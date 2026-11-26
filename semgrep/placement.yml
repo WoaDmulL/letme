@@ -1,0 +1,52 @@
+# Where code may live. Each rule excludes the files where it allows the code.
+rules:
+  - id: duration-outside-timing
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      A delay written outside `src/backend/timing.rs` hides a timing assumption, and the next
+      person cannot tell whether it is a guess or a measured minimum. Name it in
+      `src/backend/timing.rs` with the reason it is long enough.
+    pattern-regex: \bDuration::(?:from_\w+|new)\s*\(
+    paths:
+      exclude:
+        - "backend/timing.rs"
+
+  - id: target-os-outside-selector
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      Platform checks belong where backends are declared (`src/backend.rs`) or chosen
+      (`src/backend/select.rs`), or in `letme-sys`. A platform check anywhere else hides a
+      difference from the traits. Gate the whole module in `src/backend.rs`, or move the
+      difference behind a backend trait.
+    pattern-regex: \bcfg(?:_attr)?!?\([^;{}\]]*?\b(?:target_os|target_family|target_vendor|windows|unix)\b
+    paths:
+      exclude:
+        - "backend.rs"
+        - "backend/select.rs"
+
+  - id: env-read-outside-selector
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      Environment variables decide which backend runs, and that decision is made once in
+      `src/backend/select.rs`. Reading them anywhere else lets two parts of the crate disagree
+      about the session. Pass what the backend needs from `src/backend/select.rs`.
+    pattern-regex: \benv::(?:var|var_os|vars|vars_os)\s*\(|\b(?:option_)?env!\s*\(|\buse\s+std::env::(?:\{[^}]*\b)?vars?(?:_os)?\b
+    paths:
+      exclude:
+        - "backend/select.rs"
+
+  - id: cross-backend-import
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      A backend reaching into another backend couples two platforms, so a change for one breaks the
+      other. Only `src/backend.rs` and `src/backend/select.rs` name backends. Move what two
+      backends share into `src/proto` (pure codecs) or `letme-sys` (FFI).
+    pattern-regex: \b(?:crate::backend|super)(?:::super)*::(?:\{[^}]*?\b)?(?:x11|wayland|portal|uinput|windows|macos)\b
+    paths:
+      exclude:
+        - "backend.rs"
+        - "backend/select.rs"

@@ -1,0 +1,10 @@
+mod capability;
+#[cfg(test)]
+pub(crate) mod fake;
+mod select;
+pub(crate) mod timing;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod x11;
+
+pub(crate) use capability::{Backends, Clipboard, Direction, Focus, Keyboard, Pointer};
+pub(crate) use select::{connect, paste_combo};

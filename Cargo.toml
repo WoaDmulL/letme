@@ -1,0 +1,68 @@
+[package]
+name = "letme"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Let me type, paste, move, focus and control: input injection and clipboard on Windows, macOS, X11 and Wayland, with no dependencies."
+authors = ["Alexandru Rizea"]
+license = "MIT"
+repository = "https://github.com/WoaDmulL/letme"
+keywords = ["input", "clipboard", "wayland", "x11", "automation"]
+categories = ["os", "command-line-utilities"]
+publish = false
+
+# None, by design.
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+unused_lifetimes = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+cognitive_complexity = "warn"
+excessive_nesting = "warn"
+# A doc comment only where the code cannot say it.
+missing_errors_doc = "allow"
+
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+mem_forget = "deny"
+
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+panic_in_result_fn = "deny"
+unreachable = "deny"
+unimplemented = "deny"
+string_slice = "deny"
+todo = "warn"
+exit = "deny"
+indexing_slicing = "warn"
+dbg_macro = "deny"
+unwrap_in_result = "deny"
+get_unwrap = "deny"
+unused_result_ok = "deny"
+let_underscore_must_use = "deny"
+map_err_ignore = "deny"
+infinite_loop = "deny"
+
+exhaustive_enums = "deny"
+wildcard_enum_match_arm = "deny"
+redundant_test_prefix = "warn"
+print_stdout = "deny"
+print_stderr = "deny"
+
+mod_module_files = "deny"
+
+shadow_unrelated = "warn"
+str_to_string = "warn"
+if_then_some_else_none = "warn"
+semicolon_outside_block = "warn"

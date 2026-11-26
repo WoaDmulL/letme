@@ -1,0 +1,16 @@
+rules:
+  - id: change-log-comment
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      A comment that records the change ("added for #12", "fixes #40") describes history, which
+      the commit message keeps. Drop it, or say why the code is the way it is.
+    pattern-regex: (?://[/!]?|/\*[*!]?)\s*(?i:added|fix(?:ed|es)?|changed?|updated?)\s+(?i:for|in)?\s*(?:(?i:PR\b|pull request|issue\b)|#\d+|v\d+(?:\.\d+)*\b(?!\s+of\b))
+
+  - id: stringly-error
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      A `String` or boxed error can only be printed: callers cannot match on what went wrong.
+      Return `crate::Result` and add an `Error` variant when no existing one fits.
+    pattern-regex: Result<[^<>;{]*?(?:<[^<>]*>[^<>;{]*?)*,\s*(?:std::string::)?(?:String|&(?:'static\s+)?str|Box<dyn\s+(?:(?:std|core)::error::)?Error(?:\s*\+\s*[^<>]+)?>)\s*>

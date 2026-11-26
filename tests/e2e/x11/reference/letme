@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# letme's commands done by xdotool and xclip. `just e2e x11 --reference` runs the tests on it:
+# a test that fails here is wrong, not letme.
+set -euo pipefail
+
+button_number() {
+    case ${1:-left} in
+        left) echo 1 ;; middle) echo 2 ;; right) echo 3 ;; back) echo 8 ;; forward) echo 9 ;;
+    esac
+}
+
+# xdotool names keys by keysym: a single character goes as its Unicode keysym, U0021 for `!`.
+xdotool_combo() {
+    local combo=$1 key=${1##*+} modifiers=
+    [ "$key" = "$combo" ] || modifiers=${combo%+*}+
+    if [ "${#key}" -eq 1 ]; then key=$(printf 'U%04X' "'$key"); fi
+    printf '%s%s' "$modifiers" "$key"
+}
+
+wheel() {
+    local steps=$1 negative=$2 positive=$3
+    if [ "$steps" -lt 0 ]; then xdotool click --repeat "${steps#-}" "$negative"; fi
+    if [ "$steps" -gt 0 ]; then xdotool click --repeat "$steps" "$positive"; fi
+}
+
+case $1 in
+    type) xdotool type --delay 12 -- "$2" ;;
+    press | control) xdotool key "$(xdotool_combo "$2")" ;;
+    move)
+        if [ "$2" = --by ]; then xdotool mousemove_relative -- "$3" "$4"; else xdotool mousemove "$2" "$3"; fi ;;
+    click) xdotool click "$(button_number "${2:-left}")" ;;
+    scroll) wheel "$2" 6 7; wheel "$3" 4 5 ;;
+    focus)
+        case $2 in
+            --class) window=$(xdotool search --onlyvisible --classname "^$3\$" | head -1) ;;
+            --title) window=$(xdotool search --onlyvisible --name "$3" | head -1) ;;
+            --pid) window=$(xdotool search --onlyvisible --pid "$3" | head -1) ;;
+        esac
+        xdotool windowactivate --sync "$window" ;;
+    copy) xclip -selection clipboard -t "${3:-text/plain;charset=utf-8}" -i ;;
+    read)
+        mime=${3:-UTF8_STRING}
+        if ! xclip -selection clipboard -t TARGETS -o 2>/dev/null | grep -qx "$mime"; then
+            echo "letme: the clipboard holds no ${3:-text/plain;charset=utf-8}" >&2
+            exit 1
+        fi
+        xclip -selection clipboard -t "$mime" -o ;;
+    paste) printf '%s' "$2" | xclip -selection clipboard -i; sleep 0.1; xdotool key ctrl+v ;;
+esac
