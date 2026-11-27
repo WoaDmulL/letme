@@ -46,8 +46,10 @@ impl LetMe {
         with_session(|me| me.paste(text))
     }
 
-    /// `x` and `y` count from the top-left corner of the desktop, in its own units: points on
-    /// macOS, logical pixels on Wayland, pixels on X11 and Windows.
+    /// `x` and `y` count from the desktop's origin, in its own units: points on macOS, logical
+    /// pixels on Wayland, pixels on X11 and Windows. On macOS the origin is the main display's
+    /// top-left corner, and on Wayland the compositor's, so a display to its left or above it has
+    /// negative coordinates.
     pub fn move_to(x: i32, y: i32) -> Result<()> {
         with_session(|me| me.move_to(x, y))
     }

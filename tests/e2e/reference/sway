@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# letme's commands done by wtype, swaymsg and wl-clipboard. `just e2e sway --reference` runs the
+# tests on it: a test that fails here is wrong, not letme.
+set -euo pipefail
+
+button_name() {
+    case ${1:-left} in
+        left) echo button1 ;; middle) echo button2 ;; right) echo button3 ;;
+        back) echo button8 ;; forward) echo button9 ;;
+    esac
+}
+
+# The key goes as text, with Shift for a shifted character of a US keyboard, as a US keyboard
+# types it.
+wtype_combo() {
+    local combo=$1 key=${1##*+} names=() modifiers=() releases=() modifier
+    if [ "$key" != "$combo" ]; then
+        IFS=+ read -ra names <<<"${combo%+*}"
+    fi
+    if [ "${#key}" -eq 1 ] && [[ '!@#$%^&*()_+{}:"~|<>?' == *"$key"* ]]; then
+        names+=(shift)
+    fi
+    if [ "${#names[@]}" -gt 0 ]; then
+        for modifier in "${names[@]}"; do
+            case $modifier in super) modifier=logo ;; control) modifier=ctrl ;; esac
+            modifiers+=(-M "$modifier")
+            releases=(-m "$modifier" "${releases[@]}")
+        done
+    fi
+    case $key in
+        enter) key=(-k Return) ;; tab) key=(-k Tab) ;; escape) key=(-k Escape) ;;
+        *) key=("$key") ;;
+    esac
+    wtype "${modifiers[@]}" "${key[@]}" "${releases[@]}"
+}
+
+# Buttons 4 to 7 are the wheel: up, down, left, right. sway scrolls on the press and again on the
+# release, so only presses.
+wheel() {
+    local steps=$1 negative=$2 positive=$3 button
+    if [ "$steps" -lt 0 ]; then button=$negative; else button=$positive; fi
+    for _ in $(seq "${steps#-}"); do
+        swaymsg -q seat - cursor press "$button"
+    done
+}
+
+case $1 in
+    type) wtype -- "$2" ;;
+    press | control) wtype_combo "$2" ;;
+    move)
+        if [ "$2" = --by ]; then swaymsg -q -- seat - cursor move "$3" "$4"; else swaymsg -q seat - cursor set "$2" "$3"; fi ;;
+    click)
+        swaymsg -q seat - cursor press "$(button_name "${2:-}")"
+        swaymsg -q seat - cursor release "$(button_name "${2:-}")" ;;
+    scroll) wheel "$2" button6 button7; wheel "$3" button4 button5 ;;
+    focus)
+        case $2 in
+            --class) swaymsg -q "[app_id=\"^$3\$\"] focus" ;;
+            --title) swaymsg -q "[title=\"$3\"] focus" ;;
+            --pid)
+                echo "letme: this desktop offers no way to control the window focus" >&2
+                exit 1 ;;
+        esac ;;
+    copy) wl-copy --type "${3:-text/plain;charset=utf-8}" ;;
+    read)
+        mime=${3:-text/plain;charset=utf-8}
+        if ! wl-paste --list-types 2>/dev/null | grep -qxF "$mime"; then
+            echo "letme: the clipboard holds no $mime" >&2
+            exit 1
+        fi
+        wl-paste --no-newline --type "$mime" ;;
+    paste) printf '%s' "$2" | wl-copy; sleep 0.1; wtype -M ctrl v -m ctrl ;;
+esac

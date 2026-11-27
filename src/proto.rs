@@ -3,6 +3,10 @@
 #![warn(clippy::arithmetic_side_effects)]
 
 mod bytes;
+pub(crate) mod keysym;
+pub(crate) mod wayland;
+pub(crate) mod wire;
 pub(crate) mod x11;
+pub(crate) mod xkb;
 
 pub(crate) use bytes::{Reader, Writer};

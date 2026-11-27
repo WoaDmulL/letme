@@ -1,4 +1,5 @@
-/// Reads little-endian values. Every read past the end returns `None`, never panics.
+/// Reads values, little-endian unless the name says otherwise. Every read past the end returns
+/// `None`, never panics.
 #[derive(Debug, Clone)]
 pub(crate) struct Reader<'a> {
     rest: &'a [u8],
@@ -41,6 +42,14 @@ impl<'a> Reader<'a> {
         self.array().map(|bytes| u32::from_le_bytes(*bytes))
     }
 
+    pub(crate) fn u32_ne(&mut self) -> Option<u32> {
+        self.array().map(|bytes| u32::from_ne_bytes(*bytes))
+    }
+
+    pub(crate) fn i32_ne(&mut self) -> Option<i32> {
+        self.array().map(|bytes| i32::from_ne_bytes(*bytes))
+    }
+
     pub(crate) fn rest(&self) -> &'a [u8] {
         self.rest
     }
@@ -52,7 +61,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Writes little-endian values.
+/// Writes values, little-endian unless the name says otherwise.
 #[derive(Debug, Default)]
 pub(crate) struct Writer {
     bytes: Vec<u8>,
@@ -76,6 +85,16 @@ impl Writer {
 
     pub(crate) fn u32(&mut self, value: u32) -> &mut Self {
         self.bytes.extend_from_slice(&value.to_le_bytes());
+        self
+    }
+
+    pub(crate) fn u32_ne(&mut self, value: u32) -> &mut Self {
+        self.bytes.extend_from_slice(&value.to_ne_bytes());
+        self
+    }
+
+    pub(crate) fn i32_ne(&mut self, value: i32) -> &mut Self {
+        self.bytes.extend_from_slice(&value.to_ne_bytes());
         self
     }
 

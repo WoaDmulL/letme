@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 mod args;
 mod error;
 mod output;

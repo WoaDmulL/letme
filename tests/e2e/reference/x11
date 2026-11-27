@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# letme's commands done by xdotool and xclip. `just e2e x11 --reference` runs the tests on it:
-# a test that fails here is wrong, not letme.
+# letme's commands done by xdotool and xclip. `just e2e x11 --reference` runs the tests on it, and
+# so does `just e2e darling --reference`, since Darling's pasteboard is the X11 CLIPBOARD. A test
+# that fails here is wrong, not letme.
 set -euo pipefail
 
 button_number() {
@@ -17,6 +18,17 @@ xdotool_combo() {
     printf '%s%s' "$modifiers" "$key"
 }
 
+# xdotool types a newline as Linefeed, which GTK does not insert.
+type_lines() {
+    local rest=$1
+    while [[ $rest == *$'\n'* ]]; do
+        xdotool type --delay 12 -- "${rest%%$'\n'*}"
+        xdotool key Return
+        rest=${rest#*$'\n'}
+    done
+    xdotool type --delay 12 -- "$rest"
+}
+
 wheel() {
     local steps=$1 negative=$2 positive=$3
     if [ "$steps" -lt 0 ]; then xdotool click --repeat "${steps#-}" "$negative"; fi
@@ -24,11 +36,11 @@ wheel() {
 }
 
 case $1 in
-    type) xdotool type --delay 12 -- "$2" ;;
+    type) type_lines "$2" ;;
     press | control) xdotool key "$(xdotool_combo "$2")" ;;
     move)
         if [ "$2" = --by ]; then xdotool mousemove_relative -- "$3" "$4"; else xdotool mousemove "$2" "$3"; fi ;;
-    click) xdotool click "$(button_number "${2:-left}")" ;;
+    click) xdotool click "$(button_number "${2:-}")" ;;
     scroll) wheel "$2" 6 7; wheel "$3" 4 5 ;;
     focus)
         case $2 in
@@ -40,7 +52,7 @@ case $1 in
     copy) xclip -selection clipboard -t "${3:-text/plain;charset=utf-8}" -i ;;
     read)
         mime=${3:-UTF8_STRING}
-        if ! xclip -selection clipboard -t TARGETS -o 2>/dev/null | grep -qx "$mime"; then
+        if ! xclip -selection clipboard -t TARGETS -o 2>/dev/null | grep -qxF "$mime"; then
             echo "letme: the clipboard holds no ${3:-text/plain;charset=utf-8}" >&2
             exit 1
         fi

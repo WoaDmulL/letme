@@ -1,13 +1,14 @@
-# An X11 desktop with no screen: Xvfb, openbox for EWMH focus, and the tools that check letme.
 # Tumbleweed, so a letme built on a rolling-release host finds a glibc as new as its own.
 FROM registry.opensuse.org/opensuse/tumbleweed:latest
 
 RUN zypper --non-interactive install --no-recommends \
         xorg-x11-server-Xvfb xkeyboard-config xkbcomp openbox \
-        xdotool xprop xclip xmodmap xev \
-        python3 python3-tk dejavu-fonts fontconfig \
+        xdotool xprop xclip xmodmap \
+        sway xwayland wtype wl-clipboard jq \
+        x11vnc scrot imlib2-loaders wayvnc grim \
+        python3 python3-gobject typelib-1_0-Gtk-4_0 dejavu-fonts fontconfig \
         bash gawk diffutils findutils procps glibc-locale-base \
     && zypper clean --all \
     && fc-cache --force
 
-ENV LANG=C.UTF-8
+ENV LANG=C.UTF-8 GSK_RENDERER=cairo GDK_DISABLE=gl,vulkan GTK_A11Y=none

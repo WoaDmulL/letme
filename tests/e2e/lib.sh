@@ -1,6 +1,7 @@
 # The end-to-end runner. A test file defines test_* functions and calls `run_tests "$@"` last; an
 # argument runs only the tests whose name contains it.
-# Each test runs in its own subshell with `set -e`; `before_each`, when defined, runs first.
+# Each test runs in its own subshell with `set -eE`; `before_each`, when defined, runs first.
+# `after_failure`, when defined, runs after a test fails, while its windows are still open.
 # Each test is its own process group, and what it leaves running in the background ends with it.
 
 fail() {
@@ -19,7 +20,6 @@ eventually() {
     within 3 "$@"
 }
 
-# Retries a check for up to the given seconds.
 within() {
     local seconds=$1
     shift
@@ -30,9 +30,30 @@ within() {
     return 1
 }
 
+# Waits for the events still on their way after a check matched.
+settle() {
+    sleep 0.3
+}
+
 expect_eq() {
     local what=$1 actual=$2 expected=$3
     [ "$actual" = "$expected" ] || fail "$what is $(printf %q "$actual"), expected $(printf %q "$expected")"
+}
+
+output_is() {
+    local expected=$1
+    shift
+    [ "$("$@")" = "$expected" ]
+}
+
+# Runs the command until it prints the expected output, then once more after `settle`, so an extra
+# event that trails the expected ones fails the check.
+expect_output() {
+    local what=$1 expected=$2 actual
+    shift 2
+    if eventually output_is "$expected" "$@"; then settle; fi
+    actual=$("$@") || true
+    expect_eq "$what" "$actual" "$expected"
 }
 
 run_tests() {
@@ -50,6 +71,9 @@ run_tests() {
         group=$!
         wait "$group"
         status=$?
+        if [ "$status" -ne 0 ] && [ "$status" -ne 77 ] && declare -F after_failure >/dev/null; then
+            after_failure "$test" >>"/tmp/$test.output" 2>&1 || true
+        fi
         kill -- "-$group" 2>/dev/null || true
         output=$(cat "/tmp/$test.output")
         case $status in

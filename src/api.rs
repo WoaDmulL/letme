@@ -9,7 +9,7 @@ mod window;
 
 pub use combo::{Combo, IntoCombo};
 pub use content::{Content, PNG_MIME, TEXT_MIME};
-pub use error::{Capability, Error, ProtocolError, Result};
+pub use error::{Capability, Error, Permission, ProtocolError, Result};
 pub use key::{FunctionKey, Key, Modifier, Named};
 pub use letme::LetMe;
 pub use pointer::Button;
@@ -32,6 +32,7 @@ mod tests {
         is_send_and_sync::<Content>();
         is_send_and_sync::<Error>();
         is_send_and_sync::<Key>();
+        is_send_and_sync::<Permission>();
         is_send_and_sync::<Window>();
         is_send::<Session>();
     }

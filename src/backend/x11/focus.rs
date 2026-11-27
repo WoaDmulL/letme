@@ -58,11 +58,8 @@ fn find(connection: &mut Connection, wanted: &WindowMatch) -> Result<Option<u32>
     let root = connection.root();
     let windows = connection.property(root, list, false)?.words();
     for &window in windows.iter().rev() {
-        match matches(connection, window, wanted) {
-            Ok(true) => return Ok(Some(window)),
-            Ok(false) => {}
-            Err(Error::Protocol(error)) if error.is_window_gone() => {}
-            Err(error) => return Err(error),
+        if matches(connection, window, wanted)? {
+            return Ok(Some(window));
         }
     }
     Ok(None)
@@ -70,27 +67,42 @@ fn find(connection: &mut Connection, wanted: &WindowMatch) -> Result<Option<u32>
 
 fn matches(connection: &mut Connection, window: u32, wanted: &WindowMatch) -> Result<bool> {
     Ok(match wanted {
-        WindowMatch::Title(text) => title(connection, window)?.contains(text.as_str()),
+        WindowMatch::Title(text) => {
+            title(connection, window)?.is_some_and(|title| title.contains(text.as_str()))
+        }
         WindowMatch::Class(class) => {
-            let value = connection.property(window, proto::WM_CLASS, false)?.value;
-            value
-                .split(|&byte| byte == 0)
-                .any(|part| part == class.as_bytes())
+            let value = connection.window_property(window, proto::WM_CLASS)?;
+            value.is_some_and(|value| {
+                value
+                    .value
+                    .split(|&byte| byte == 0)
+                    .any(|part| part == class.as_bytes())
+            })
         }
         WindowMatch::Pid(pid) => {
             let atom = connection.atom("_NET_WM_PID")?;
-            connection.property(window, atom, false)?.words().first() == Some(pid)
+            let value = connection.window_property(window, atom)?;
+            value.is_some_and(|value| value.words().first() == Some(pid))
         }
     })
 }
 
-fn title(connection: &mut Connection, window: u32) -> Result<String> {
+/// `None` when the window closed.
+fn title(connection: &mut Connection, window: u32) -> Result<Option<String>> {
     let name = connection.atom("_NET_WM_NAME")?;
-    let mut value = connection.property(window, name, false)?.value;
+    let Some(mut value) = connection
+        .window_property(window, name)?
+        .map(|name| name.value)
+    else {
+        return Ok(None);
+    };
     if value.is_empty() {
-        value = connection.property(window, proto::WM_NAME, false)?.value;
+        let Some(old) = connection.window_property(window, proto::WM_NAME)? else {
+            return Ok(None);
+        };
+        value = old.value;
     }
-    Ok(String::from_utf8_lossy(&value).into_owned())
+    Ok(Some(String::from_utf8_lossy(&value).into_owned()))
 }
 
 /// The window manager activates the window on its own time. Waiting for it here means a

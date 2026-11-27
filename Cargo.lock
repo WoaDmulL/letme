@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "letme"
 version = "0.1.0"
+dependencies = [
+ "letme-sys",
+]
+
+[[package]]
+name = "letme-sys"
+version = "0.1.0"

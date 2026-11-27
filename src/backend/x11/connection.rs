@@ -134,13 +134,23 @@ impl Connection {
         property: u32,
         delete: bool,
     ) -> Result<Property> {
-        let get = proto::GetProperty {
-            window,
-            property,
-            delete,
-        };
-        let reply = self.call(proto::get_property(&get))?;
-        proto::read_property(&reply).ok_or_else(unreadable)
+        match self.get_property(window, property, delete)? {
+            Answer::Reply(property) => Ok(property),
+            Answer::Rejected(error) => Err(rejected(error, Rejected::This)),
+        }
+    }
+
+    /// `None` when the window no longer exists: another client's window can close at any moment.
+    pub(crate) fn window_property(
+        &mut self,
+        window: u32,
+        property: u32,
+    ) -> Result<Option<Property>> {
+        match self.get_property(window, property, false)? {
+            Answer::Reply(property) => Ok(Some(property)),
+            Answer::Rejected(error) if error.code == BAD_WINDOW => Ok(None),
+            Answer::Rejected(error) => Err(rejected(error, Rejected::This)),
+        }
     }
 
     /// The extension's major opcode, or `None` when the server lacks it.
@@ -170,17 +180,45 @@ impl Connection {
         }
     }
 
-    /// The reply to the request numbered `sequence`. An error for that request is its own
-    /// rejection; an error for an earlier request without a reply is reported here too, as the
-    /// first moment the caller can hear of it.
+    fn get_property(
+        &mut self,
+        window: u32,
+        property: u32,
+        delete: bool,
+    ) -> Result<Answer<Property>> {
+        let get = proto::GetProperty {
+            window,
+            property,
+            delete,
+        };
+        let sequence = self.send(proto::get_property(&get))?;
+        Ok(match self.answer(sequence)? {
+            Answer::Reply(reply) => {
+                Answer::Reply(proto::read_property(&reply).ok_or_else(unreadable)?)
+            }
+            Answer::Rejected(error) => Answer::Rejected(error),
+        })
+    }
+
     fn reply(&mut self, sequence: u16) -> Result<Vec<u8>> {
+        match self.answer(sequence)? {
+            Answer::Reply(reply) => Ok(reply),
+            Answer::Rejected(error) => Err(rejected(error, Rejected::This)),
+        }
+    }
+
+    /// The server's answer to the request numbered `sequence`. An error for an earlier request
+    /// without a reply is reported here, as the first moment the caller can hear of it.
+    fn answer(&mut self, sequence: u16) -> Result<Answer<Vec<u8>>> {
         loop {
             let packet = self.read_packet(None)?.ok_or_else(unreadable)?;
             match proto::read_packet(&packet).ok_or_else(unreadable)? {
-                Packet::Reply { sequence: answered } if answered == sequence => return Ok(packet),
+                Packet::Reply { sequence: answered } if answered == sequence => {
+                    return Ok(Answer::Reply(packet));
+                }
                 Packet::Reply { .. } => {}
                 Packet::Error(error) if error.sequence == sequence => {
-                    return Err(rejected(error, Rejected::This));
+                    return Ok(Answer::Rejected(error));
                 }
                 Packet::Error(error) => return Err(rejected(error, Rejected::Earlier)),
                 Packet::Event(event) => self.events.push_back(event),
@@ -270,6 +308,12 @@ fn unreadable() -> Error {
     ))
 }
 
+/// A reply, or the error the server sent instead.
+enum Answer<T> {
+    Reply(T),
+    Rejected(XError),
+}
+
 #[derive(Clone, Copy)]
 enum Rejected {
     /// The error answers the request being waited for.
@@ -298,10 +342,7 @@ fn rejected(error: XError, which: Rejected) -> Error {
         "the X server rejected {request} {}.{} with {name} (code {}, value {:#x})",
         error.major, error.minor, error.code, error.value
     );
-    Error::Protocol(match which {
-        Rejected::This if error.code == BAD_WINDOW => ProtocolError::window_gone(message),
-        Rejected::This | Rejected::Earlier => ProtocolError::new(message),
-    })
+    Error::Protocol(ProtocolError::new(message))
 }
 
 #[cfg(test)]
@@ -333,7 +374,7 @@ mod tests {
     const CREATE_WINDOW: u8 = 1;
     const GET_PROPERTY: u8 = 20;
 
-    fn rejection(result: Result<Property>) -> ProtocolError {
+    fn rejection<T: std::fmt::Debug>(result: Result<T>) -> ProtocolError {
         match result {
             Err(Error::Protocol(error)) => error,
             other => panic!("expected a rejection, got {other:?}"),
@@ -346,7 +387,6 @@ mod tests {
             error(request.sequence, BAD_WINDOW, 0x222, request.opcode)
         });
         let rejected = rejection(connection.property(0x222, proto::WM_NAME, false));
-        assert!(rejected.is_window_gone());
         let expected = "the X server rejected request 20.0 with BadWindow (code 3, value 0x222)";
         assert_eq!(rejected.to_string(), expected);
     }
@@ -362,9 +402,17 @@ mod tests {
         connection
             .send(proto::create_input_window(window, ROOT, 0))
             .unwrap();
-        let rejected = rejection(connection.property(ROOT, proto::WM_NAME, false));
-        assert!(!rejected.is_window_gone());
+        let rejected = rejection(connection.window_property(ROOT, proto::WM_NAME));
         assert!(rejected.to_string().contains("an earlier request 1.0"));
+    }
+
+    #[test]
+    fn a_closed_window_has_no_properties() {
+        let mut connection = fake_server::serve(|request, _| {
+            error(request.sequence, BAD_WINDOW, 0x222, request.opcode)
+        });
+        let property = connection.window_property(0x222, proto::WM_NAME).unwrap();
+        assert!(property.is_none());
     }
 
     #[test]

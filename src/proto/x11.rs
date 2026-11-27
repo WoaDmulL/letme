@@ -2,14 +2,12 @@
 
 mod authority;
 mod display;
-mod keysym;
 pub(crate) mod packet;
 mod request;
 mod setup;
 
 pub(crate) use authority::find_cookie;
 pub(crate) use display::parse_display;
-pub(crate) use keysym::{SHIFT, char_keysym, keysym};
 pub(crate) use packet::{Event, Packet, SelectionRequest, XError, packet_length, read_packet};
 pub(crate) use request::*;
 pub(crate) use setup::{Setup, SetupReply, read_setup, setup_length, setup_request};

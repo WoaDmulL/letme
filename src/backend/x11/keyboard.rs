@@ -4,6 +4,7 @@ use std::thread;
 
 use super::{Connection, Shared, lock};
 use crate::backend::{Direction, Keyboard, timing};
+use crate::proto::keysym;
 use crate::proto::x11::{self as proto, fake};
 use crate::{Error, Key, Modifier, ProtocolError, Result};
 
@@ -101,7 +102,7 @@ impl Keys<'_> {
     /// Counts the key as held before its events go out, so a failure halfway is undone.
     fn press(&mut self, key: Key) -> Result<()> {
         let keymap = Keymap::fetch(self.connection, self.xkb)?;
-        let keysym = proto::keysym(key);
+        let keysym = keysym::keysym(key);
         let (keycode, needs_shift, remapped) = if let Some((keycode, shifted)) = keymap.find(keysym)
         {
             (keycode, shifted, false)
@@ -112,7 +113,7 @@ impl Keys<'_> {
         };
         let shift_held = self.holds(Key::Modifier(Modifier::Shift));
         let shift = if needs_shift && !shift_held {
-            keymap.find(proto::SHIFT).map(|(shift, _)| shift)
+            keymap.find(keysym::SHIFT).map(|(shift, _)| shift)
         } else {
             None
         };
@@ -135,7 +136,7 @@ impl Keys<'_> {
         let Some(index) = self.held.iter().rposition(|held| held.key == key) else {
             let keymap = Keymap::fetch(self.connection, self.xkb)?;
             let (keycode, _) = keymap
-                .find(proto::keysym(key))
+                .find(keysym::keysym(key))
                 .ok_or(Error::NoKeycode(key))?;
             send_key(self.connection, self.xtest, fake::KEY_RELEASE, keycode)?;
             return self.connection.sync();
@@ -164,7 +165,7 @@ fn next_run(keymap: &Keymap, chars: &mut Peekable<Chars<'_>>) -> (Vec<char>, Vec
     let mut run = Vec::new();
     let mut remaps: Vec<(u32, u8)> = Vec::new();
     while let Some(&char) = chars.peek() {
-        let keysym = proto::char_keysym(char);
+        let keysym = keysym::char_keysym(char);
         let missing = keymap.find(keysym).is_none();
         if missing && !remaps.iter().any(|&(mapped, _)| mapped == keysym) {
             let Some(keycode) = spares.next() else {
@@ -185,9 +186,9 @@ fn type_run(
     run: &[char],
     remaps: &[(u32, u8)],
 ) -> Result<()> {
-    let shift = keymap.find(proto::SHIFT).map(|(keycode, _)| keycode);
+    let shift = keymap.find(keysym::SHIFT).map(|(keycode, _)| keycode);
     for &char in run {
-        let keysym = proto::char_keysym(char);
+        let keysym = keysym::char_keysym(char);
         let remapped = remaps.iter().find(|&&(mapped, _)| mapped == keysym);
         let (keycode, shifted) = match (keymap.find(keysym), remapped) {
             (Some(found), _) => found,
@@ -442,7 +443,7 @@ mod tests {
 
     #[test]
     fn a_shifted_character_is_pressed_with_shift() {
-        let (mut keyboard, sent) = keyboard(|_| vec![ONE, EXCLAM, proto::SHIFT, 0]);
+        let (mut keyboard, sent) = keyboard(|_| vec![ONE, EXCLAM, keysym::SHIFT, 0]);
         keyboard.key(Key::Char('!'), Direction::Press).unwrap();
         keyboard.key(Key::Char('!'), Direction::Release).unwrap();
         let expected = [

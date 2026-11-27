@@ -1,0 +1,38 @@
+# Darling (macOS 11 on Linux), Xvfb for Darling's AppKit, and Rust with the x86_64-apple-darwin
+# target. letme links against Darling's own frameworks, so no Apple SDK is needed.
+# Ubuntu 24.04: the release ships its packages for noble only.
+FROM docker.io/library/ubuntu:24.04@sha256:9a04f13b3f80ef056361e30868593b1cfd2279fe19e4081cb93a90bf56819d6a
+
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates curl unzip xvfb xclip x11-utils
+
+# The packages a command-line program with AppKit needs: no Python, Perl, Ruby or JavaScriptCore.
+RUN --mount=type=tmpfs,target=/debs \
+    curl -fsSL -o /debs/debs.zip \
+        https://github.com/darlinghq/darling/releases/download/v0.1.20260608/debs_20260608.zip \
+    && echo "27469ef3932da2e91dd7fb34b70e3628a3e54b7af9fb5480051f44af35eca1fd  /debs/debs.zip" | sha256sum -c \
+    && unzip -q /debs/debs.zip -d /debs && cd /debs/debs_20260609 \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ./darling-core_*.deb ./darling-system_*.deb ./darling-cli_*.deb ./darling-cli-gui-common_*.deb \
+        ./darling-cli-python2-common_*.deb ./darling-gui_*.deb ./darling-cli-devenv-gui-common_*.deb \
+        ./darling-iokitd_*.deb ./darling-iosurface_*.deb
+
+# The same Rust as the maintainer's host, so clippy reports the same lints.
+ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
+RUN --mount=type=tmpfs,target=/rustup \
+    curl -fsSL -o /rustup/rustup-init \
+        https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-unknown-linux-gnu/rustup-init \
+    && echo "b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55  /rustup/rustup-init" | sha256sum -c \
+    && chmod +x /rustup/rustup-init \
+    && /rustup/rustup-init -y --no-modify-path --profile minimal --default-toolchain 1.98.0 \
+        --target x86_64-apple-darwin --component clippy,rustfmt
+
+# Link with the toolchain's lld in its ld64 mode, against the system root Darling installs, for
+# the macOS version Darling reports. Darling's CoreGraphics lacks CGEventSetFlags, CGEventGetFlags
+# and CGWindowListCopyWindowInfo, and its Carbon lacks IsSecureEventInputEnabled: `-U` lets the
+# link leave them to run time, where calling one aborts.
+ENV SDKROOT=/usr/libexec/darling \
+    MACOSX_DEPLOYMENT_TARGET=11.0 \
+    CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER=rust-lld \
+    CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS="-C linker-flavor=ld64.lld -C link-arg=-U -C link-arg=_CGEventSetFlags -C link-arg=-U -C link-arg=_CGEventGetFlags -C link-arg=-U -C link-arg=_CGWindowListCopyWindowInfo -C link-arg=-U -C link-arg=_IsSecureEventInputEnabled"
+RUN ln -s /opt/rustup/toolchains/1.98.0-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld /usr/local/bin/rust-lld

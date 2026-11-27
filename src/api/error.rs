@@ -12,6 +12,9 @@ pub enum Error {
     /// The desktop offers no way to provide this capability. Every function that needs the
     /// capability can return it.
     Unsupported(Capability),
+    /// The system has not given `letme` a permission it needs. Every function that needs the
+    /// permission can return it, until the user gives it.
+    NotPermitted(Permission),
     /// The text is not a key combination, or the combination repeats a modifier as its key.
     /// [`LetMe::press`](crate::LetMe::press) and [`Combo::new`](crate::Combo::new) return it.
     InvalidCombo(String),
@@ -41,27 +44,23 @@ pub enum Error {
 #[derive(Debug)]
 pub struct ProtocolError {
     message: String,
-    window_gone: bool,
+    cause: Option<io::Error>,
 }
 
 impl ProtocolError {
     pub(crate) fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
-            window_gone: false,
+            cause: None,
         }
     }
 
-    /// The request named a window that no longer exists.
-    pub(crate) fn window_gone(message: impl Into<String>) -> Self {
+    /// A step that failed because the system refused a call.
+    pub(crate) fn caused_by(message: impl Into<String>, cause: io::Error) -> Self {
         Self {
-            message: message.into(),
-            window_gone: true,
+            cause: Some(cause),
+            ..Self::new(message)
         }
-    }
-
-    pub(crate) fn is_window_gone(&self) -> bool {
-        self.window_gone
     }
 }
 
@@ -71,7 +70,13 @@ impl fmt::Display for ProtocolError {
     }
 }
 
-impl std::error::Error for ProtocolError {}
+impl std::error::Error for ProtocolError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.cause
+            .as_ref()
+            .map(|cause| cause as &(dyn std::error::Error + 'static))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -82,12 +87,22 @@ pub enum Capability {
     Clipboard,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Permission {
+    /// macOS lets an app post keys and pointer events and raise other apps' windows only with
+    /// it. The user gives it in System Settings to the app that runs `letme`, such as the
+    /// terminal.
+    Accessibility,
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unsupported(capability) => {
                 write!(f, "this desktop offers no way to control the {capability}")
             }
+            Self::NotPermitted(permission) => permission.fmt(f),
             Self::InvalidCombo(combo) => write!(f, "not a key combination: {combo:?}"),
             Self::NoWindow(window) => match &window.0 {
                 WindowMatch::Title(title) => write!(f, "no window title contains {title:?}"),
@@ -115,14 +130,26 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Connect(error) | Self::Disconnected(error) | Self::Thread(error) => Some(error),
+            Self::Protocol(error) => error.source(),
             Self::Unsupported(_)
+            | Self::NotPermitted(_)
             | Self::InvalidCombo(_)
             | Self::NoWindow(_)
             | Self::NotActivated(_)
             | Self::OutOfRange { .. }
-            | Self::NoKeycode(_)
-            | Self::Protocol(_) => None,
+            | Self::NoKeycode(_) => None,
         }
+    }
+}
+
+impl fmt::Display for Permission {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Accessibility => {
+                "macOS has not given the Accessibility permission to the app that runs letme; \
+                 allow it in System Settings, Privacy & Security, Accessibility"
+            }
+        })
     }
 }
 
@@ -157,6 +184,11 @@ mod tests {
         let no_keycode = Error::NoKeycode(Key::Char('é'));
         let expected = "the keyboard layout lacks é and has no free keycode to put it on";
         assert_eq!(no_keycode.to_string(), expected);
+        let not_permitted = Error::NotPermitted(Permission::Accessibility);
+        let accessibility = "macOS has not given the Accessibility permission to the app that \
+                             runs letme; allow it in System Settings, Privacy & Security, \
+                             Accessibility";
+        assert_eq!(not_permitted.to_string(), accessibility);
     }
 
     #[test]
@@ -166,6 +198,17 @@ mod tests {
         assert_eq!(
             error.source().map(ToString::to_string),
             Some("no socket".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_protocol_error_shows_its_message_once_and_its_cause_as_the_source() {
+        let cause = io::Error::new(io::ErrorKind::OutOfMemory, "no memory");
+        let error = Error::Protocol(ProtocolError::caused_by("cannot make a pipe", cause));
+        assert_eq!(error.to_string(), "cannot make a pipe");
+        assert_eq!(
+            error.source().map(ToString::to_string),
+            Some("no memory".to_owned())
         );
     }
 }

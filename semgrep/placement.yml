@@ -17,14 +17,17 @@ rules:
     severity: ERROR
     message: >-
       Platform checks belong where backends are declared (`src/backend.rs`) or chosen
-      (`src/backend/select.rs`), or in `letme-sys`. A platform check anywhere else hides a
-      difference from the traits. Gate the whole module in `src/backend.rs`, or move the
-      difference behind a backend trait.
+      (`src/backend/select.rs`), or in `letme-sys`. `src/lib.rs` and `src/backend/timing.rs` only
+      leave out the codecs and waits no backend of the platform uses. A platform check anywhere
+      else hides a difference from the traits. Gate the whole module in `src/backend.rs`, or move
+      the difference behind a backend trait.
     pattern-regex: \bcfg(?:_attr)?!?\([^;{}\]]*?\b(?:target_os|target_family|target_vendor|windows|unix)\b
     paths:
       exclude:
         - "backend.rs"
         - "backend/select.rs"
+        - "backend/timing.rs"
+        - "lib.rs"
 
   - id: env-read-outside-selector
     languages: [rust]
