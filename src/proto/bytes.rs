@@ -50,6 +50,15 @@ impl<'a> Reader<'a> {
         self.array().map(|bytes| i32::from_ne_bytes(*bytes))
     }
 
+    pub(crate) fn u64_ne(&mut self) -> Option<u64> {
+        self.array().map(|bytes| u64::from_ne_bytes(*bytes))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn f32_ne(&mut self) -> Option<f32> {
+        self.array().map(|bytes| f32::from_ne_bytes(*bytes))
+    }
+
     pub(crate) fn rest(&self) -> &'a [u8] {
         self.rest
     }
@@ -94,6 +103,16 @@ impl Writer {
     }
 
     pub(crate) fn i32_ne(&mut self, value: i32) -> &mut Self {
+        self.bytes.extend_from_slice(&value.to_ne_bytes());
+        self
+    }
+
+    pub(crate) fn u64_ne(&mut self, value: u64) -> &mut Self {
+        self.bytes.extend_from_slice(&value.to_ne_bytes());
+        self
+    }
+
+    pub(crate) fn f32_ne(&mut self, value: f32) -> &mut Self {
         self.bytes.extend_from_slice(&value.to_ne_bytes());
         self
     }

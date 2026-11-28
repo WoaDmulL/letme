@@ -33,7 +33,7 @@ doc:
 semgrep:
     ./scripts/semgrep.sh
 
-# Run the end-to-end tests on one desktop (x11, sway, darling) in a container (`just e2e sway --reference`, `--watch`, `--shell`)
+# Run the end-to-end tests on one desktop (x11, sway, ei, gnome, kde, darling) in a container (`just e2e sway --reference`, `--watch`, `--shell`)
 e2e desktop *args:
     ./scripts/e2e.sh {{ desktop }} {{ args }}
 
@@ -44,6 +44,18 @@ clippy-macos:
 # Run the unit and CLI tests for macOS under Darling, in a container
 test-macos:
     ./tests/e2e/darling/run.sh unit
+
+# Lint the Windows code for x86_64-pc-windows-gnu in the Wine image
+clippy-windows:
+    ./tests/e2e/wine/run.sh cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnu -- -D warnings
+
+# Run the unit and CLI tests for Windows under Wine, then the ignored ones that need a desktop, in a container
+test-windows:
+    ./tests/e2e/wine/run.sh unit
+
+# Run the end-to-end tests for Windows under Wine, against its notepad, in a container (`just e2e-windows paste`: only the tests whose name contains `paste`)
+e2e-windows *args:
+    ./tests/e2e/wine/run.sh e2e {{ args }}
 
 # Lint the Windows and macOS code from Linux (needs rustup with both targets)
 check-cross:

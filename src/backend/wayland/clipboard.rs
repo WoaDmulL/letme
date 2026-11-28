@@ -3,9 +3,7 @@
 //! takes over. Data control lets a client without a window do both.
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -13,14 +11,14 @@ use std::time::{Duration, Instant};
 
 use super::connection::{Event, unreadable};
 use super::{Connection, Shared, lock};
-use crate::backend::{Clipboard, timing};
+use crate::backend::paste_wait::wait_for_paste;
+use crate::backend::pipe::{self, no_pipe};
+use crate::backend::sync::{Ended, ending, tell};
+use crate::backend::{Clipboard, Keeper, timing};
+use crate::proto::mime::{content_for, offered, pick};
 use crate::proto::wayland::data_control::{self, DeviceEvent, OfferEvent, SourceEvent};
 use crate::proto::wayland::interface;
-use crate::{Content, Error, ProtocolError, Result, TEXT_MIME};
-
-/// The names text goes by besides [`TEXT_MIME`]: older apps and X11 apps under `XWayland` ask
-/// for these.
-const TEXT_NAMES: [&str; 2] = ["text/plain", "UTF8_STRING"];
+use crate::{Content, Error, ProtocolError, Result};
 
 pub(crate) struct WaylandClipboard {
     connection: Shared,
@@ -30,6 +28,8 @@ pub(crate) struct WaylandClipboard {
     /// When the paste keys can have gone out after the last [`Clipboard::write`], and the time
     /// of each read since.
     written: Option<(Instant, Receiver<Instant>)>,
+    /// The end of the last owner thread.
+    owner_ended: Option<Ended>,
 }
 
 /// What the owner thread needs to connect on its own.
@@ -47,28 +47,55 @@ impl WaylandClipboard {
             manager,
             seat,
             written: None,
+            owner_ended: None,
         }
     }
 }
 
-impl Clipboard for WaylandClipboard {
-    fn write(&mut self, content: Content) -> Result<()> {
+impl WaylandClipboard {
+    fn own(&mut self, contents: Vec<Content>) -> Result<()> {
         let (owned, owned_receiver) = mpsc::channel();
         let (fetched, fetched_receiver) = mpsc::channel();
+        let (owner_ending, owner_ended) = ending();
         let settings = self.owner.clone();
         thread::Builder::new()
             .name("letme-clipboard".to_owned())
-            .spawn(move || serve(&settings, &content, &owned, &fetched))
+            .spawn(move || {
+                serve(&settings, &contents, &owned, &fetched);
+                drop(owner_ending);
+            })
             .map_err(Error::Thread)?;
         owned_receiver
             .recv()
             .unwrap_or_else(|_thread_ended| Err(not_owned()))?;
         let keys_sent = timing::deadline(timing::CLIPBOARD_SETTLE);
         self.written = Some((keys_sent, fetched_receiver));
+        self.owner_ended = Some(owner_ended);
         Ok(())
     }
 
-    fn read(&mut self, mime: &str) -> Result<Option<Vec<u8>>> {
+    /// Leaves the clipboard without a source. The compositor cancels the owner thread's source,
+    /// and the thread ends.
+    fn clear(&mut self) -> Result<()> {
+        let mut connection = lock(&self.connection);
+        let device = connection.new_id();
+        connection.send(data_control::get_data_device(
+            self.manager,
+            device,
+            self.seat,
+        ))?;
+        connection.send(data_control::set_selection(device, 0))?;
+        let events = connection.roundtrip()?;
+        let (_, offers) = selection(device, &events)?;
+        release(&mut connection, device, offers.keys())
+    }
+
+    /// Runs `action` on the offer the clipboard holds now and its types, then releases every
+    /// offer the compositor made.
+    fn with_selection<T>(
+        &mut self,
+        action: impl FnOnce(&mut Connection, Option<(u32, &[String])>) -> Result<T>,
+    ) -> Result<T> {
         let mut connection = lock(&self.connection);
         let device = connection.new_id();
         connection.send(data_control::get_data_device(
@@ -78,17 +105,45 @@ impl Clipboard for WaylandClipboard {
         ))?;
         let events = connection.roundtrip()?;
         let (selection, offers) = selection(device, &events)?;
-        let wanted = selection
-            .and_then(|offer| offers.get(&offer).map(|types| (offer, types)))
-            .and_then(|(offer, types)| Some((offer, pick(mime, types)?)));
-        let data = match wanted {
-            Some((offer, name)) => receive(&mut connection, offer, name).map(Some),
-            None => Ok(None),
-        };
+        let held =
+            selection.and_then(|offer| offers.get(&offer).map(|types| (offer, types.as_slice())));
+        let result = action(&mut connection, held);
         let released = release(&mut connection, device, offers.keys());
-        let data = data?;
+        let result = result?;
         released?;
-        Ok(data)
+        Ok(result)
+    }
+}
+
+impl Clipboard for WaylandClipboard {
+    fn write(&mut self, content: Content) -> Result<()> {
+        self.own(vec![content])
+    }
+
+    fn read(&mut self, mime: &str) -> Result<Option<Vec<u8>>> {
+        self.with_selection(|connection, held| {
+            let wanted = held.and_then(|(offer, types)| Some((offer, pick(mime, types)?)));
+            match wanted {
+                Some((offer, name)) => receive(connection, offer, name).map(Some),
+                None => Ok(None),
+            }
+        })
+    }
+
+    fn save(&mut self) -> Result<Vec<Content>> {
+        self.with_selection(|connection, held| {
+            let Some((offer, types)) = held else {
+                return Ok(Vec::new());
+            };
+            save_types(connection, offer, types)
+        })
+    }
+
+    fn restore(&mut self, saved: Vec<Content>) -> Result<()> {
+        if saved.is_empty() {
+            return self.clear();
+        }
+        self.own(saved)
     }
 
     /// Waits for a read that starts once the paste keys can have gone out, then until reads stop
@@ -98,24 +153,11 @@ impl Clipboard for WaylandClipboard {
             wait_for_paste(*keys_sent, fetched, timeout);
         }
     }
-}
 
-/// `false` when no read starts after `keys_sent` before `timeout` passes.
-fn wait_for_paste(keys_sent: Instant, fetched: &Receiver<Instant>, timeout: Duration) -> bool {
-    let deadline = timing::deadline(timeout);
-    let mut read_after_keys = false;
-    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-        let wait = if read_after_keys {
-            left.min(timing::PASTE_LINGER)
-        } else {
-            left
-        };
-        let Ok(read) = fetched.recv_timeout(wait) else {
-            break;
-        };
-        read_after_keys |= read >= keys_sent;
+    fn keeper(&mut self) -> Option<Keeper> {
+        let owner_ended = self.owner_ended.clone()?;
+        Some(Box::new(move |timeout| owner_ended.wait(timeout)))
     }
-    read_after_keys
 }
 
 /// The types each offer can give its data as.
@@ -144,40 +186,25 @@ fn selection(device: u32, events: &[Event]) -> Result<(Option<u32>, Offers)> {
     Ok((selection.filter(|&offer| offer != 0), offers))
 }
 
-/// The offered type to ask for: `mime` itself, or for text one of its other names.
-fn pick<'a>(mime: &str, offered: &'a [String]) -> Option<&'a str> {
-    let names = if mime == TEXT_MIME {
-        &TEXT_NAMES[..]
-    } else {
-        &[]
-    };
-    std::iter::once(mime)
-        .chain(names.iter().copied())
-        .find_map(|name| offered.iter().find(|offered| *offered == name))
-        .map(String::as_str)
-}
-
-/// The owner writes the data into a pipe and closes it. A hung owner never closes it, so each
-/// wait for more has a limit.
-fn receive(connection: &mut Connection, offer: u32, mime: &str) -> Result<Vec<u8>> {
-    let (mut reader, writer) = letme_sys::pipe().map_err(no_pipe)?;
-    connection.send_with_fd(data_control::receive(offer, mime), writer.as_fd())?;
-    drop(writer);
-    let mut data = Vec::new();
-    let mut chunk = [0; 16384];
-    loop {
-        let readable =
-            letme_sys::wait_readable(reader.as_fd(), timing::SELECTION_REPLY).map_err(no_pipe)?;
-        if !readable {
-            return Err(no_answer());
-        }
-        match reader.read(&mut chunk) {
-            Ok(0) => return Ok(data),
-            Ok(count) => data.extend_from_slice(chunk.get(..count).unwrap_or(&[])),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(no_pipe(error)),
+/// The data of each of `types` the owner gives. A type it fails to give is left out, so that one
+/// type does not stop `insert`.
+fn save_types(connection: &mut Connection, offer: u32, types: &[String]) -> Result<Vec<Content>> {
+    let mut saved = Vec::new();
+    for name in types {
+        match receive(connection, offer, name) {
+            Ok(data) => saved.push(Content::new(name.clone(), data)),
+            Err(Error::Disconnected(error)) => return Err(Error::Disconnected(error)),
+            Err(_) => {}
         }
     }
+    Ok(saved)
+}
+
+fn receive(connection: &mut Connection, offer: u32, mime: &str) -> Result<Vec<u8>> {
+    let (reader, writer) = letme_sys::pipe().map_err(no_pipe)?;
+    connection.send_with_fd(data_control::receive(offer, mime), writer.as_fd())?;
+    drop(writer);
+    pipe::read_data(reader.into())
 }
 
 fn release<'a>(
@@ -195,12 +222,13 @@ fn release<'a>(
 /// the time of each read on `fetched`.
 fn serve(
     settings: &OwnerSettings,
-    content: &Content,
+    contents: &[Content],
     ready: &Sender<Result<()>>,
     fetched: &Sender<Instant>,
 ) {
+    letme_sys::block_sigpipe();
     let taken = Connection::open(&settings.socket)
-        .and_then(|connection| Owner::take(connection, settings.interface, content));
+        .and_then(|connection| Owner::take(connection, settings.interface, contents));
     let (mut owner, early) = match taken {
         Ok(taken) => taken,
         Err(error) => {
@@ -210,20 +238,15 @@ fn serve(
     };
     tell(ready, Ok(()));
     for event in early {
-        if !owner.handle(&event, content, fetched) {
+        if !owner.handle(&event, contents, fetched) {
             return;
         }
     }
     while let Ok(Some(event)) = owner.connection.next_event(None) {
-        if !owner.handle(&event, content, fetched) {
+        if !owner.handle(&event, contents, fetched) {
             return;
         }
     }
-}
-
-/// A send fails only when the receiver is gone, and then no one waits for the message.
-fn tell<T>(sender: &Sender<T>, message: T) {
-    let _no_one_waits = sender.send(message);
 }
 
 struct Owner {
@@ -237,13 +260,13 @@ impl Owner {
     fn take(
         mut connection: Connection,
         manager_interface: (&'static str, u32),
-        content: &Content,
+        contents: &[Content],
     ) -> Result<(Self, Vec<Event>)> {
         let seat = connection.bind(interface::SEAT)?.ok_or_else(not_owned)?;
         let manager = connection.bind(manager_interface)?.ok_or_else(not_owned)?;
         let source = connection.new_id();
         connection.send(data_control::create_data_source(manager, source))?;
-        for mime in offered(content) {
+        for (mime, _) in offered(contents) {
             connection.send(data_control::offer(source, mime))?;
         }
         let device = connection.new_id();
@@ -262,17 +285,18 @@ impl Owner {
 
     /// Answers one event. `false` once another client took the clipboard, or the compositor
     /// sent what the owner cannot read.
-    fn handle(&mut self, event: &Event, content: &Content, fetched: &Sender<Instant>) -> bool {
+    fn handle(&mut self, event: &Event, contents: &[Content], fetched: &Sender<Instant>) -> bool {
         if event.object != self.source {
             return true;
         }
         match data_control::source_event(&event.bytes) {
-            Some(SourceEvent::Send(_)) => {
+            Some(SourceEvent::Send(mime)) => {
                 let read = Instant::now();
+                let data = content_for(contents, &mime).map_or(&[][..], Content::data);
                 let sent = self
                     .connection
                     .take_fd()
-                    .is_some_and(|fd| send_data(fd, content.data()));
+                    .is_some_and(|fd| pipe::send_data(fd, data));
                 if sent {
                     tell(fetched, read);
                 }
@@ -284,53 +308,20 @@ impl Owner {
     }
 }
 
-/// The source sends the same bytes for each.
-fn offered(content: &Content) -> Vec<&str> {
-    let mut types = vec![content.mime()];
-    if content.mime() == TEXT_MIME {
-        types.extend(TEXT_NAMES);
-    }
-    types
-}
-
-/// Writes in pieces a pipe takes at once, so a reader that stops reading cannot hold the owner.
-/// `false` when the reader did not take the data.
-fn send_data(fd: OwnedFd, data: &[u8]) -> bool {
-    let mut pipe = File::from(fd);
-    for piece in data.chunks(letme_sys::PIPE_BUF) {
-        let writable = letme_sys::wait_writable(pipe.as_fd(), timing::SELECTION_REPLY);
-        if !matches!(writable, Ok(true)) || pipe.write_all(piece).is_err() {
-            return false;
-        }
-    }
-    true
-}
-
 fn not_owned() -> Error {
     Error::Protocol(ProtocolError::new(
         "the compositor did not let letme set the clipboard",
     ))
 }
 
-fn no_answer() -> Error {
-    Error::Protocol(ProtocolError::new(
-        "the app that owns the clipboard did not answer",
-    ))
-}
-
-fn no_pipe(error: io::Error) -> Error {
-    Error::Protocol(ProtocolError::caused_by(
-        "the clipboard data could not pass through a pipe",
-        error,
-    ))
-}
-
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
     use std::sync::{Arc, Mutex};
 
-    use super::super::fake_server::{self, Log, Request, event, message, uints};
+    use super::super::fake_server::{self, DataControlServer, Log, Request, event, message, uints};
     use super::*;
+    use crate::TEXT_MIME;
 
     const REGISTRY: u32 = 2;
     const MANAGER: u32 = 40;
@@ -402,35 +393,20 @@ mod tests {
     }
 
     #[test]
-    fn an_owner_that_never_answers_is_reported() {
+    fn an_owner_that_never_answers_is_no_answer_and_leaves_the_connection_open() {
         let mut clipboard = clipboard(None);
         let result = clipboard.read(TEXT_MIME);
-        assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
+        assert!(matches!(result, Err(Error::NoAnswer)), "{result:?}");
+        assert_eq!(clipboard.read("image/png").unwrap(), None);
     }
 
     #[test]
     fn a_source_another_client_replaces_at_once_does_not_own_the_clipboard() {
         let (mut connection, _log) = fake_server::serve_with(rival());
         connection.read_registry().unwrap();
-        let content = Content::text("copied");
-        let taken = Owner::take(connection, interface::EXT_DATA_CONTROL_MANAGER, &content);
+        let contents = [Content::text("copied")];
+        let taken = Owner::take(connection, interface::EXT_DATA_CONTROL_MANAGER, &contents);
         assert!(matches!(taken, Err(Error::Protocol(_))));
-    }
-
-    #[test]
-    fn a_read_before_the_paste_keys_does_not_end_the_wait() {
-        let (fetched, reads) = mpsc::channel();
-        let keys_sent = timing::deadline(timing::CLIPBOARD_SETTLE);
-        fetched.send(Instant::now()).unwrap();
-        assert!(!wait_for_paste(keys_sent, &reads, timing::PASTE_LINGER));
-        fetched.send(keys_sent).unwrap();
-        assert!(wait_for_paste(keys_sent, &reads, timing::PASTE_LINGER));
-    }
-
-    #[test]
-    fn a_reader_that_stops_reading_does_not_hold_the_owner() {
-        let (_reader, writer) = letme_sys::pipe().unwrap();
-        assert!(!send_data(OwnedFd::from(writer), &vec![0; 1 << 20]));
     }
 
     #[test]
@@ -463,20 +439,52 @@ mod tests {
         assert_eq!(selection(5, &events).unwrap().0, None);
     }
 
-    #[test]
-    fn text_is_asked_for_by_another_name_when_its_own_is_missing() {
-        let offered = ["UTF8_STRING".to_owned(), "image/png".to_owned()];
-        assert_eq!(pick(TEXT_MIME, &offered), Some("UTF8_STRING"));
-        assert_eq!(pick("image/png", &offered), Some("image/png"));
-        assert_eq!(pick("image/jpeg", &offered), None);
+    /// A clipboard whose connections, the owner thread's too, reach `compositor`.
+    fn on_compositor(compositor: &DataControlServer) -> WaylandClipboard {
+        let mut connection = Connection::open(&compositor.socket).unwrap();
+        let seat = connection.bind(interface::SEAT).unwrap().unwrap();
+        let manager_interface = interface::EXT_DATA_CONTROL_MANAGER;
+        let manager = connection.bind(manager_interface).unwrap().unwrap();
+        let owner = OwnerSettings {
+            socket: compositor.socket.clone(),
+            interface: manager_interface,
+        };
+        WaylandClipboard::new(Arc::new(Mutex::new(connection)), owner, manager, seat)
     }
 
     #[test]
-    fn text_is_offered_by_every_name() {
-        assert_eq!(
-            offered(&Content::text("hi")),
-            [TEXT_MIME, "text/plain", "UTF8_STRING"]
-        );
-        assert_eq!(offered(&Content::png(vec![])), ["image/png"]);
+    fn an_empty_restore_unsets_the_selection_and_ends_the_owner_thread() {
+        let compositor = DataControlServer::start("clear");
+        let mut clipboard = on_compositor(&compositor);
+        clipboard.write(Content::text("secret")).unwrap();
+        assert!(compositor.has_selection());
+        let keeper = clipboard.keeper().unwrap();
+        clipboard.restore(Vec::new()).unwrap();
+        assert!(!compositor.has_selection());
+        assert!(keeper(Some(timing::SELECTION_REPLY)));
+    }
+
+    #[test]
+    fn a_keeper_with_a_limit_gives_up_while_letme_owns_the_clipboard_and_can_wait_again() {
+        let compositor = DataControlServer::start("keep");
+        let mut clipboard = on_compositor(&compositor);
+        clipboard.write(Content::text("kept")).unwrap();
+        assert!(!clipboard.keeper().unwrap()(Some(
+            timing::SILENT_SERVER_REPLY
+        )));
+        assert!(!clipboard.keeper().unwrap()(Some(
+            timing::SILENT_SERVER_REPLY
+        )));
+        on_compositor(&compositor)
+            .write(Content::text("taken"))
+            .unwrap();
+        assert!(clipboard.keeper().unwrap()(Some(timing::SELECTION_REPLY)));
+    }
+
+    #[test]
+    fn a_save_takes_every_offered_type() {
+        let mut clipboard = clipboard(Some(b"copied"));
+        let saved = clipboard.save().unwrap();
+        assert_eq!(saved, [Content::new("text/plain", b"copied".to_vec())]);
     }
 }

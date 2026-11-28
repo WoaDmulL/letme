@@ -1,19 +1,23 @@
 //! A compositor on the other end of a socket pair. It records each request and the files that
 //! came with them, answers `wl_display.sync`, and answers other requests as a test scripts it.
+//! Its data control compositor listens on a socket file, for the clipboard owner thread's own
+//! connection.
 #![expect(
     clippy::arithmetic_side_effects,
     reason = "test code: a length that overflows fails the test, as it should"
 )]
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::net::UnixStream;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::{env, process, thread};
 
 use super::Connection;
 use super::connection::Event;
-use crate::proto::wayland::display;
+use crate::backend::sync::lock;
+use crate::proto::wayland::{display, interface};
 use crate::proto::wire::{self, ArgReader, Args, read_header, read_message};
 
 #[derive(Debug, Clone)]
@@ -44,12 +48,12 @@ pub(crate) struct Log {
 
 impl Log {
     pub(crate) fn requests(&self) -> Vec<Request> {
-        locked(&self.requests).clone()
+        lock(&self.requests).clone()
     }
 
     /// The text of each file received that holds one, in order. A pipe holds none.
     pub(crate) fn files(&self) -> Vec<String> {
-        locked(&self.files)
+        lock(&self.files)
             .iter_mut()
             .filter_map(|file| {
                 file.seek(SeekFrom::Start(0)).ok()?;
@@ -62,7 +66,7 @@ impl Log {
 
     /// The last file received, which the server then no longer holds open.
     pub(crate) fn take_last_file(&self) -> Option<File> {
-        locked(&self.files).pop()
+        lock(&self.files).pop()
     }
 }
 
@@ -80,6 +84,69 @@ pub(crate) fn serve_with(
     let recorder = log.clone();
     thread::spawn(move || run(&server, &recorder, answer));
     (Connection::from_stream(client), log)
+}
+
+/// A compositor on a socket file, for every connection [`Connection::open`] makes, the clipboard
+/// owner thread's too. It offers a seat and ext data control, and keeps the selection: a
+/// `set_selection` cancels the source it replaces, on that source's connection.
+pub(crate) struct DataControlServer {
+    pub(crate) socket: PathBuf,
+    /// The connection and the source that hold the selection.
+    selection: Arc<Mutex<Option<(UnixStream, u32)>>>,
+}
+
+/// The object [`Connection::open`] gets the registry as: the first id after the display's.
+const REGISTRY: u32 = 2;
+
+impl DataControlServer {
+    pub(crate) fn start(name: &str) -> Self {
+        let dir = env::temp_dir().join(format!("letme-wayland-{}-{name}", process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("wayland-0");
+        let _stale = fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let selection = Arc::default();
+        let shared = Arc::clone(&selection);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let stream = stream.unwrap();
+                let answer = selecting(stream.try_clone().unwrap(), Arc::clone(&shared));
+                thread::spawn(move || run(&stream, &Log::default(), answer));
+            }
+        });
+        Self { socket, selection }
+    }
+
+    pub(crate) fn has_selection(&self) -> bool {
+        lock(&self.selection).is_some()
+    }
+}
+
+/// One connection's answers: the globals, and the selection its devices set.
+fn selecting(
+    stream: UnixStream,
+    selection: Arc<Mutex<Option<(UnixStream, u32)>>>,
+) -> impl FnMut(&Request, &Log) -> Vec<Vec<u8>> + Send + 'static {
+    let offered = [
+        (1, interface::SEAT),
+        (2, interface::EXT_DATA_CONTROL_MANAGER),
+    ];
+    let (mut manager, mut devices) = (None, Vec::new());
+    move |request, _| {
+        if let Some((2, id)) = bound(request, REGISTRY) {
+            manager = Some(id);
+        } else if Some(request.object) == manager && request.opcode == 1 {
+            devices.push(request.word(0));
+        } else if devices.contains(&request.object) && request.opcode == 0 {
+            let source = request.word(0);
+            let mut selection = lock(&selection);
+            if let Some((mut owner, replaced)) = selection.take() {
+                let _gone = owner.write_all(&uints(replaced, 1, &[]));
+            }
+            *selection = (source != 0).then(|| (stream.try_clone().unwrap(), source));
+        }
+        globals(request, &offered)
+    }
 }
 
 /// The `wl_registry.global` events that answer `wl_display.get_registry`, one per name and
@@ -144,9 +211,9 @@ fn run(mut server: &UnixStream, log: &Log, mut answer: impl FnMut(&Request, &Log
             Ok(0) | Err(_) => return,
             Ok(count) => buffer.extend_from_slice(&chunk[..count]),
         }
-        locked(&log.files).extend(fds.into_iter().map(File::from));
+        lock(&log.files).extend(fds.into_iter().map(File::from));
         while let Some(request) = next_request(&mut buffer) {
-            locked(&log.requests).push(request.clone());
+            lock(&log.requests).push(request.clone());
             let mut events = answer(&request, log);
             if request.object == display::ID && request.opcode == 0 {
                 events.extend(sync_answer(request.word(0)));
@@ -177,8 +244,4 @@ fn sync_answer(callback: u32) -> [Vec<u8>; 2] {
             args.uint(callback);
         }),
     ]
-}
-
-fn locked<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
-    shared.lock().unwrap_or_else(PoisonError::into_inner)
 }

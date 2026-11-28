@@ -15,7 +15,51 @@ xdotool_combo() {
     local combo=$1 key=${1##*+} modifiers=
     [ "$key" = "$combo" ] || modifiers=${combo%+*}+
     if [ "${#key}" -eq 1 ]; then key=$(printf 'U%04X' "'$key"); fi
+    case $key in insert) key=Insert ;; esac
     printf '%s%s' "$modifiers" "$key"
+}
+
+# A terminal pastes with Ctrl+Shift+V. The names are some of letme's.
+paste_keys() {
+    local class
+    class=$(xprop -id "$(xdotool getactivewindow)" WM_CLASS 2>/dev/null || true)
+    if [[ ${class,,} =~ \"(alacritty|kitty|konsole|gnome-terminal|xfce4-terminal|st)\" ]]; then
+        echo ctrl+shift+v
+    else
+        echo ctrl+v
+    fi
+}
+
+paste() {
+    local keys=$1 text=$2
+    printf '%s' "$text" | xclip -selection clipboard -i
+    sleep 0.1
+    xdotool key "$(xdotool_combo "$keys")"
+}
+
+copy() {
+    local mime=text/plain\;charset=utf-8 loops=()
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --mime) mime=$2; shift ;;
+            --foreground) loops=(-quiet) ;;
+        esac
+        shift
+    done
+    xclip -selection clipboard -t "$mime" "${loops[@]}" -i >/dev/null
+}
+
+# Types short text of one line, else pastes it and puts the clipboard's text back.
+insert() {
+    local text=$1 saved
+    if [ "${#text}" -le 64 ] && [[ $text != *[$'\n\t']* ]]; then
+        type_lines "$text"
+        return
+    fi
+    saved=$(xclip -selection clipboard -o 2>/dev/null || true)
+    paste "$(paste_keys)" "$text"
+    sleep 0.3
+    printf '%s' "$saved" | xclip -selection clipboard -i
 }
 
 # xdotool types a newline as Linefeed, which GTK does not insert.
@@ -49,7 +93,7 @@ case $1 in
             --pid) window=$(xdotool search --onlyvisible --pid "$3" | head -1) ;;
         esac
         xdotool windowactivate --sync "$window" ;;
-    copy) xclip -selection clipboard -t "${3:-text/plain;charset=utf-8}" -i ;;
+    copy) shift; copy "$@" ;;
     read)
         mime=${3:-UTF8_STRING}
         if ! xclip -selection clipboard -t TARGETS -o 2>/dev/null | grep -qxF "$mime"; then
@@ -57,5 +101,7 @@ case $1 in
             exit 1
         fi
         xclip -selection clipboard -t "$mime" -o ;;
-    paste) printf '%s' "$2" | xclip -selection clipboard -i; sleep 0.1; xdotool key ctrl+v ;;
+    paste)
+        if [ "$2" = --keys ]; then paste "$3" "$4"; else paste "$(paste_keys)" "$2"; fi ;;
+    insert) insert "$2" ;;
 esac

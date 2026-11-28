@@ -7,7 +7,6 @@ pub(crate) const HEADER: usize = 8;
 /// libwayland drops a client that sends a longer message.
 const MAX_MESSAGE: usize = 4096;
 
-/// The arguments of a message, in order.
 #[derive(Debug, Default)]
 pub(crate) struct Args {
     writer: Writer,

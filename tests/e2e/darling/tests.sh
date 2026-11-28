@@ -15,6 +15,7 @@ allow it in System Settings, Privacy & Security, Accessibility"
 
 before_each() {
     pkill -x xclip || true
+    pkill -x letme || true
 }
 
 # The reference is a Linux script; letme for macOS runs under Darling.
@@ -48,7 +49,15 @@ test_read_fails_when_the_clipboard_lacks_the_type() {
 }
 
 test_copy_keeps_serving_after_letme_exits() {
-    pending "Darling's pasteboard is an X11 selection that the copying process owns, and letme exits right after copying"
+    pending "Darling's pasteboard is an X11 selection that the copying process owns, and letme for macOS leaves the pasteboard to the system and exits"
+}
+
+test_copy_serves_a_large_clipboard_whole() {
+    pending "Darling's pasteboard is an X11 selection that the copying process owns, and letme for macOS leaves the pasteboard to the system and exits"
+}
+
+test_copy_in_the_foreground_runs_until_another_program_copies() {
+    pending "letme for macOS leaves the pasteboard to the system, so copy --foreground returns at once"
 }
 
 test_keys_report_the_missing_accessibility_permission() {

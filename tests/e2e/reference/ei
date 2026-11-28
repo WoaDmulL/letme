@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""letme's input commands done by libei and libxkbcommon. `just e2e ei --reference` runs the
+tests on it: a test that fails here is wrong, not letme.
+
+A character is the key that libxkbcommon's own state types it with in the active layout, with
+the fewest of Shift and AltGr (ISO_Level3_Shift) held; a newline is Return and a tab is Tab, as
+letme presses them. A shortcut's key that the active layout lacks is its key in another layout,
+as apps match shortcuts. A character or key no layout gives goes to the text device as its keysym,
+but not with modifiers held."""
+import ctypes
+import os
+import select
+import sys
+import time
+
+ei = ctypes.CDLL("libei.so.1")
+xkb = ctypes.CDLL("libxkbcommon.so.0")
+
+P = ctypes.c_void_p
+for name, result, args in [
+    ("ei_new_sender", P, [P]),
+    ("ei_configure_name", None, [P, ctypes.c_char_p]),
+    ("ei_setup_backend_socket", ctypes.c_int, [P, ctypes.c_char_p]),
+    ("ei_get_fd", ctypes.c_int, [P]),
+    ("ei_dispatch", None, [P]),
+    ("ei_get_event", P, [P]),
+    ("ei_event_get_type", ctypes.c_int, [P]),
+    ("ei_event_get_seat", P, [P]),
+    ("ei_event_get_device", P, [P]),
+    ("ei_event_unref", P, [P]),
+    ("ei_device_ref", P, [P]),
+    ("ei_device_has_capability", ctypes.c_bool, [P, ctypes.c_int]),
+    ("ei_device_get_region_at", P, [P, ctypes.c_double, ctypes.c_double]),
+    ("ei_device_keyboard_get_keymap", P, [P]),
+    ("ei_keymap_get_fd", ctypes.c_int, [P]),
+    ("ei_keymap_get_size", ctypes.c_size_t, [P]),
+    ("ei_device_start_emulating", None, [P, ctypes.c_uint32]),
+    ("ei_device_stop_emulating", None, [P]),
+    ("ei_device_frame", None, [P, ctypes.c_uint64]),
+    ("ei_now", ctypes.c_uint64, [P]),
+    ("ei_device_keyboard_key", None, [P, ctypes.c_uint32, ctypes.c_bool]),
+    ("ei_device_text_keysym", None, [P, ctypes.c_uint32, ctypes.c_bool]),
+    ("ei_device_pointer_motion", None, [P, ctypes.c_double, ctypes.c_double]),
+    ("ei_device_pointer_motion_absolute", None, [P, ctypes.c_double, ctypes.c_double]),
+    ("ei_device_button_button", None, [P, ctypes.c_uint32, ctypes.c_bool]),
+    ("ei_device_scroll_discrete", None, [P, ctypes.c_int32, ctypes.c_int32]),
+    ("ei_new_ping", P, [P]),
+    ("ei_ping", None, [P]),
+]:
+    function = getattr(ei, name)
+    function.restype, function.argtypes = result, args
+ei.ei_seat_bind_capabilities.restype = None
+
+U32 = ctypes.c_uint32
+for name, result, args in [
+    ("xkb_context_new", P, [ctypes.c_int]),
+    ("xkb_keymap_new_from_string", P, [P, ctypes.c_char_p, ctypes.c_int, ctypes.c_int]),
+    ("xkb_keymap_new_from_names", P, [P, P, ctypes.c_int]),
+    ("xkb_keymap_min_keycode", U32, [P]),
+    ("xkb_keymap_max_keycode", U32, [P]),
+    ("xkb_keymap_num_layouts", U32, [P]),
+    ("xkb_keysym_from_name", U32, [ctypes.c_char_p, ctypes.c_int]),
+    ("xkb_state_new", P, [P]),
+    ("xkb_state_unref", None, [P]),
+    ("xkb_state_update_key", ctypes.c_int, [P, U32, ctypes.c_int]),
+    ("xkb_state_update_mask", ctypes.c_int, [P, U32, U32, U32, U32, U32, U32]),
+    ("xkb_state_key_get_utf32", U32, [P, U32]),
+    ("xkb_state_key_get_one_sym", U32, [P, U32]),
+]:
+    function = getattr(xkb, name)
+    function.restype, function.argtypes = result, args
+
+CONNECT, DISCONNECT, SEAT_ADDED, DEVICE_ADDED, DEVICE_RESUMED, PONG = 1, 2, 3, 5, 8, 90
+POINTER, ABSOLUTE, KEYBOARD, SCROLL, BUTTON, TEXT = 1, 2, 4, 16, 32, 64
+BUTTONS = {"left": 0x110, "right": 0x111, "middle": 0x112, "back": 0x113, "forward": 0x114}
+MODIFIERS = {"shift": "Shift_L", "control": "Control_L", "ctrl": "Control_L", "alt": "Alt_L",
+             "super": "Super_L"}
+NAMED = {"enter": "Return", "tab": "Tab", "escape": "Escape", "backspace": "BackSpace",
+         "delete": "Delete", "insert": "Insert", "home": "Home", "end": "End",
+         "pageup": "Prior", "pagedown": "Next", "left": "Left", "right": "Right", "up": "Up",
+         "down": "Down"}
+
+
+def fail(message):
+    print(f"letme: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+class Client:
+    """A sender connected to $LIBEI_SOCKET, with every seat bound."""
+
+    def __init__(self):
+        self.ei = ei.ei_new_sender(None)
+        ei.ei_configure_name(self.ei, b"letme-reference")
+        if ei.ei_setup_backend_socket(self.ei, None) != 0:
+            fail("cannot connect to the desktop")
+        self.devices = []
+        self.resumed = []
+        self.sequence = 0
+
+    def dispatch(self, until, seconds=2.0):
+        deadline = time.monotonic() + seconds
+        while not until():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False
+            select.select([ei.ei_get_fd(self.ei)], [], [], left)
+            ei.ei_dispatch(self.ei)
+            while event := ei.ei_get_event(self.ei):
+                self.handle(event)
+                ei.ei_event_unref(event)
+        return True
+
+    def handle(self, event):
+        kind = ei.ei_event_get_type(event)
+        if kind == SEAT_ADDED:
+            seat = ei.ei_event_get_seat(event)
+            ei.ei_seat_bind_capabilities(P(seat), *[ctypes.c_int(cap) for cap in
+                                         (POINTER, ABSOLUTE, KEYBOARD, SCROLL, BUTTON, TEXT)],
+                                         P(None))
+        elif kind == DEVICE_ADDED:
+            self.devices.append(ei.ei_device_ref(ei.ei_event_get_device(event)))
+        elif kind == DEVICE_RESUMED:
+            self.resumed.append(ei.ei_event_get_device(event))
+        elif kind == DISCONNECT:
+            fail("lost the connection to the desktop")
+        elif kind == PONG:
+            self.ponged = True
+
+    def device(self, capability, accepts=lambda device: True):
+        def found():
+            return any(ei.ei_device_has_capability(device, capability) and accepts(device)
+                       for device in self.resumed)
+        self.dispatch(found)
+        for device in self.resumed:
+            if ei.ei_device_has_capability(device, capability) and accepts(device):
+                return device
+        return None
+
+    def send(self, device, events):
+        """Each event in a frame of its own, inside one emulation, then a roundtrip."""
+        self.sequence += 1
+        ei.ei_device_start_emulating(device, self.sequence)
+        for event in events:
+            event()
+            ei.ei_device_frame(device, ei.ei_now(self.ei))
+        ei.ei_device_stop_emulating(device)
+        self.ponged = False
+        ei.ei_ping(ei.ei_new_ping(self.ei))
+        self.dispatch(lambda: self.ponged)
+
+
+class Layout:
+    """The keymap the keyboard device has, read through libxkbcommon."""
+
+    def __init__(self, device):
+        context = xkb.xkb_context_new(0)
+        keymap = ei.ei_device_keyboard_get_keymap(device)
+        if keymap:
+            text = os.pread(ei.ei_keymap_get_fd(keymap), ei.ei_keymap_get_size(keymap), 0)
+            self.keymap = xkb.xkb_keymap_new_from_string(context, text.rstrip(b"\0"), 1, 0)
+        else:
+            self.keymap = xkb.xkb_keymap_new_from_names(context, None, 0)
+        self.codes = range(xkb.xkb_keymap_min_keycode(self.keymap),
+                           xkb.xkb_keymap_max_keycode(self.keymap) + 1)
+
+    def state(self, layout, held=()):
+        state = xkb.xkb_state_new(self.keymap)
+        xkb.xkb_state_update_mask(state, 0, 0, 0, 0, 0, layout)
+        for code in held:
+            xkb.xkb_state_update_key(state, code, 1)
+        return state
+
+    def key_of(self, keysym_name, layout=0):
+        keysym = xkb.xkb_keysym_from_name(keysym_name.encode(), 0)
+        state = self.state(layout)
+        try:
+            return next((code for code in self.codes
+                         if xkb.xkb_state_key_get_one_sym(state, code) == keysym), None)
+        finally:
+            xkb.xkb_state_unref(state)
+
+    def stroke(self, char, layouts):
+        """The XKB keycode and the modifier keycodes that type `char`."""
+        for layout in layouts:
+            level3 = self.key_of("ISO_Level3_Shift", layout)
+            shift = self.key_of("Shift_L", layout)
+            for held in ([], [shift], [level3], [level3, shift]):
+                if None in held:
+                    continue
+                state = self.state(layout, held)
+                code = next((code for code in self.codes
+                             if xkb.xkb_state_key_get_utf32(state, code) == ord(char)), None)
+                xkb.xkb_state_unref(state)
+                if code is not None:
+                    return code, held
+        return None
+
+
+def keys(device, presses):
+    """The events of pressing the XKB keycodes in order and releasing them in reverse."""
+    events = [lambda code=code: ei.ei_device_keyboard_key(device, code - 8, True) for code in presses]
+    events += [lambda code=code: ei.ei_device_keyboard_key(device, code - 8, False)
+               for code in reversed(presses)]
+    return events
+
+
+def keysym_of(char):
+    """The keysym of a character: its code for Latin-1, else the Unicode keysym."""
+    code = ord(char)
+    return code if 0x20 <= code <= 0x7e or 0xa0 <= code <= 0xff else 0x01000000 | code
+
+
+def tap_keysym(device, keysym):
+    return [lambda: ei.ei_device_text_keysym(device, keysym, True),
+            lambda: ei.ei_device_text_keysym(device, keysym, False)]
+
+
+def type_text(client, text):
+    device = client.device(KEYBOARD) or fail("this desktop offers no way to control the keyboard")
+    layout = Layout(device)
+    steps = []
+    for char in text:
+        stroke = layout.stroke(char, [0])
+        if char in "\n\t":
+            stroke = layout.key_of({"\n": "Return", "\t": "Tab"}[char]), []
+        if stroke is not None:
+            code, held = stroke
+            steps.append((device, keys(device, held + [code])))
+            continue
+        text_device = client.device(TEXT) or fail(
+            f"the keyboard layout lacks {char}, and letme has no key to put it on")
+        steps.append((text_device, tap_keysym(text_device, keysym_of(char))))
+    while steps:
+        target = steps[0][0]
+        events = []
+        while steps and steps[0][0] == target:
+            events += steps.pop(0)[1]
+        client.send(target, events)
+
+
+def press(client, combo):
+    device = client.device(KEYBOARD) or fail("this desktop offers no way to control the keyboard")
+    layout = Layout(device)
+    *modifiers, key = combo.split("+")
+    codes = [layout.key_of(MODIFIERS[modifier]) for modifier in modifiers]
+    if key in NAMED or (key[0] == "f" and key[1:].isdigit()):
+        codes.append(layout.key_of(NAMED.get(key, key.upper())))
+    else:
+        layouts = range(xkb.xkb_keymap_num_layouts(layout.keymap))
+        stroke = layout.stroke(key, layouts)
+        if stroke is None:
+            text_device = None if modifiers else client.device(TEXT)
+            if text_device is None:
+                fail(f"the keyboard layout lacks {key}, and letme has no key to put it on")
+            client.send(text_device, tap_keysym(text_device, keysym_of(key)))
+            return
+        codes += stroke[1] + [stroke[0]]
+    client.send(device, keys(device, codes))
+
+
+def pointer(client, capability, accepts=lambda device: True):
+    return client.device(capability, accepts) or fail(
+        "this desktop offers no way to control the pointer")
+
+
+def main(verb, *args):
+    client = Client()
+    client.dispatch(lambda: len(client.resumed) == len(client.devices) and client.devices)
+    if verb == "type":
+        type_text(client, args[0])
+    elif verb in ("press", "control"):
+        press(client, args[0])
+    elif verb == "move" and args[0] == "--by":
+        device = pointer(client, POINTER)
+        dx, dy = float(args[1]), float(args[2])
+        client.send(device, [lambda: ei.ei_device_pointer_motion(device, dx, dy)])
+    elif verb == "move":
+        x, y = int(args[0]), int(args[1])
+        device = client.device(ABSOLUTE, lambda device: ei.ei_device_get_region_at(device, x, y))
+        if device is None:
+            fail(f"the desktop cannot place the pointer at {x}, {y}")
+        client.send(device, [lambda: ei.ei_device_pointer_motion_absolute(device, x, y)])
+    elif verb == "click":
+        device = pointer(client, BUTTON)
+        button = BUTTONS[args[0] if args else "left"]
+        client.send(device, [lambda: ei.ei_device_button_button(device, button, True),
+                             lambda: ei.ei_device_button_button(device, button, False)])
+    elif verb == "scroll":
+        device = pointer(client, SCROLL)
+        dx, dy = int(args[0]), int(args[1])
+        client.send(device, [lambda: ei.ei_device_scroll_discrete(device, dx * 120, dy * 120)])
+    else:
+        fail(f"the reference has no {verb}")
+
+
+main(*sys.argv[1:])

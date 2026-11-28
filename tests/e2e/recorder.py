@@ -97,6 +97,9 @@ def save_text():
     return True
 
 
+# Whether the desktop has activated the window, as the window sees it: "active 1" or "active 0".
+window.connect("notify::is-active", lambda window, _: record("active", int(window.is_active())))
+
 loop = GLib.MainLoop()
 window.connect("close-request", lambda _: loop.quit())
 GLib.timeout_add(50, save_text)

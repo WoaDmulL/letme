@@ -48,6 +48,7 @@ const _: () = assert!(size_of::<Point>() == 16 && align_of::<Point>() == 8);
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     safe fn CGEventSourceCreate(state: i32) -> Object;
+    safe fn CGEventSourceFlagsState(state: i32) -> u64;
     fn CGEventCreate(source: Object) -> Object;
     fn CGEventCreateKeyboardEvent(source: Object, keycode: u16, down: bool) -> Object;
     fn CGEventKeyboardSetUnicodeString(event: Object, length: usize, units: *const u16);
@@ -118,6 +119,12 @@ pub fn post_button(
 pub fn post_scroll(vertical: i32, horizontal: i32) -> io::Result<()> {
     post(&scroll_event(vertical, horizontal)?);
     Ok(())
+}
+
+/// The `CGEventFlags` of the modifier keys held on the keyboards now, and of Caps Lock.
+#[must_use]
+pub fn modifier_flags() -> u64 {
+    CGEventSourceFlagsState(HID_SYSTEM_STATE)
 }
 
 pub fn pointer_location() -> io::Result<(f64, f64)> {

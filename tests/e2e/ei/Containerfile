@@ -1,0 +1,24 @@
+# libei's eis-demo-server, an EIS server that prints every event a client sends. No distribution
+# installs it, so it is built from the libei release. Tumbleweed, so a letme built on a
+# rolling-release host finds a glibc as new as its own.
+FROM registry.opensuse.org/opensuse/tumbleweed:latest
+
+RUN zypper --non-interactive install --no-recommends \
+        gcc meson ninja pkgconf-pkg-config libxkbcommon-devel python3-attrs python3-Jinja2 \
+        libxkbcommon-tools xkeyboard-config curl tar gzip \
+        python3 bash gawk coreutils diffutils findutils procps glibc-locale-base \
+    && zypper clean --all
+
+RUN --mount=type=tmpfs,target=/build \
+    curl -fsSL -o /build/libei.tar.gz \
+        https://gitlab.freedesktop.org/libinput/libei/-/archive/1.6.0/libei-1.6.0.tar.gz \
+    && echo "81b4b967f0e5938492434a04f7ea2e6c6d96d3e6c44700bc691821f82281e602  /build/libei.tar.gz" | sha256sum -c \
+    && tar -xzf /build/libei.tar.gz -C /build \
+    && meson setup /build/out /build/libei-1.6.0 --prefix=/usr --buildtype=release \
+        -Dtests=disabled -Dliboeffis=disabled -Ddocumentation=[] \
+    && ninja -C /build/out \
+    && ninja -C /build/out install \
+    && install -m 0755 /build/out/tools/eis-demo-server /usr/local/bin/ \
+    && ldconfig
+
+ENV LANG=C.UTF-8

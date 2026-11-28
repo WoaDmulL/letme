@@ -2,9 +2,14 @@ use std::ffi::{CStr, c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
-use std::os::unix::net::UnixStream;
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixStream};
 use std::ptr;
 use std::time::{Duration, Instant};
+
+mod uinput;
+
+pub use uinput::UinputDevice;
 
 #[cfg(any(
     target_arch = "mips",
@@ -14,7 +19,9 @@ use std::time::{Duration, Instant};
     target_arch = "sparc",
     target_arch = "sparc64"
 ))]
-compile_error!("letme-sys has the generic Linux values of `SOL_SOCKET` and `O_CLOEXEC` only");
+compile_error!(
+    "letme-sys has the generic Linux values of `SOL_SOCKET`, `O_CLOEXEC` and `SIG_BLOCK` only"
+);
 
 #[cfg(all(
     target_env = "musl",
@@ -53,6 +60,52 @@ pub fn send_with_fds(
         let sent = unsafe { sendmsg(socket.as_raw_fd(), &raw const message, MSG_NOSIGNAL) };
         usize::try_from(sent).map_err(|_negative| io::Error::last_os_error())
     })
+}
+
+/// Sends all of `bytes`. A peer that closed the socket fails the send with `EPIPE`; it raises no
+/// `SIGPIPE`, which would end a process whose `main` is not Rust's.
+pub fn send_all(socket: &UnixStream, mut bytes: &[u8]) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let sent = retry_interrupted(|| {
+            // SAFETY: `bytes` is valid for reads of `bytes.len()` bytes until the call returns,
+            // and the kernel only reads it.
+            let sent = unsafe {
+                send(
+                    socket.as_raw_fd(),
+                    bytes.as_ptr().cast(),
+                    bytes.len(),
+                    MSG_NOSIGNAL,
+                )
+            };
+            usize::try_from(sent).map_err(|_negative| io::Error::last_os_error())
+        })?;
+        if sent == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        bytes = bytes.get(sent..).unwrap_or_default();
+    }
+    Ok(())
+}
+
+/// Connects to the socket named `name` in the abstract namespace, which has no file, so a private
+/// `/tmp` does not hide it. A name nobody listens on is `ConnectionRefused`.
+pub fn connect_abstract(name: &[u8]) -> io::Result<UnixStream> {
+    UnixStream::connect_addr(&SocketAddr::from_abstract_name(name)?)
+}
+
+/// Blocks `SIGPIPE` on the calling thread, for a thread that writes to pipes: a write to a pipe
+/// whose reader closed it then fails with `EPIPE`. The signal it raises stays pending on this
+/// thread and does nothing, as long as the thread keeps it blocked. Other threads keep their mask.
+pub fn block_sigpipe() {
+    let mut set = SigSet([0; SIGSET_WORDS]);
+    // SAFETY: `set` is a `sigset_t` that lives until the call returns. The call fails only for a
+    // null set.
+    unsafe { sigemptyset(&raw mut set) };
+    // SAFETY: as above; it fails only for an invalid signal number, and `SIGPIPE` is valid.
+    unsafe { sigaddset(&raw mut set, SIGPIPE) };
+    // SAFETY: `set` is an initialized `sigset_t` that lives until the call returns, and the old
+    // mask is not asked for. It fails only for an invalid `how`, and `SIG_BLOCK` is valid.
+    unsafe { pthread_sigmask(SIG_BLOCK, &raw const set, ptr::null_mut()) };
 }
 
 /// Reads into `buffer` and appends the descriptors that came with the bytes to `fds`, in order.
@@ -134,46 +187,51 @@ pub const PIPE_BUF: usize = 4096;
 /// wraps, as event times do.
 #[must_use]
 pub fn monotonic_millis() -> u32 {
-    let mut now = Timespec {
-        seconds: 0,
-        nanoseconds: 0,
-    };
-    // SAFETY: `now` is a `timespec` that lives until the call returns. `CLOCK_MONOTONIC` always
-    // exists, so the call cannot fail.
-    unsafe { clock_gettime(CLOCK_MONOTONIC, &raw mut now) };
-    let millis = i128::from(now.seconds) * 1000 + i128::from(now.nanoseconds) / 1_000_000;
+    let millis = monotonic_nanos() / 1_000_000;
     u32::try_from(millis & i128::from(u32::MAX)).unwrap_or(0)
+}
+
+/// Microseconds of `CLOCK_MONOTONIC`, which libei stamps its frames with.
+#[must_use]
+pub fn monotonic_micros() -> u64 {
+    u64::try_from(monotonic_nanos() / 1000).unwrap_or(0)
 }
 
 /// The most descriptors one call sends or receives, as libwayland allows per `sendmsg`.
 const MAX_FDS: usize = 28;
 
-/// `<sys/socket.h>`
+// <sys/socket.h>
 const SOL_SOCKET: c_int = 1;
 const SCM_RIGHTS: c_int = 1;
 const MSG_CTRUNC: c_int = 0x8;
 const MSG_NOSIGNAL: c_int = 0x4000;
 const MSG_CMSG_CLOEXEC: c_int = 0x4000_0000;
-/// `<sys/mman.h>`
+// <sys/mman.h>
 const MFD_CLOEXEC: c_uint = 1;
-/// `<fcntl.h>`
+// <fcntl.h>
 const O_CLOEXEC: c_int = 0o2_000_000;
-/// `<poll.h>`
+// <poll.h>
 const POLLIN: i16 = 1;
 const POLLOUT: i16 = 4;
-/// `<time.h>`
+// <time.h>
 const CLOCK_MONOTONIC: c_int = 1;
+// <signal.h>
+const SIGPIPE: c_int = 13;
+const SIG_BLOCK: c_int = 0;
 
 unsafe extern "C" {
+    fn send(socket: c_int, buffer: *const c_void, length: usize, flags: c_int) -> isize;
     fn sendmsg(socket: c_int, message: *const MsgHdr, flags: c_int) -> isize;
     fn recvmsg(socket: c_int, message: *mut MsgHdr, flags: c_int) -> isize;
     fn memfd_create(name: *const c_char, flags: c_uint) -> c_int;
     fn pipe2(fds: *mut c_int, flags: c_int) -> c_int;
     fn poll(fds: *mut PollFd, count: c_ulong, timeout: c_int) -> c_int;
     fn clock_gettime(clock: c_int, time: *mut Timespec) -> c_int;
+    fn sigemptyset(set: *mut SigSet) -> c_int;
+    fn sigaddset(set: *mut SigSet, signal: c_int) -> c_int;
+    fn pthread_sigmask(how: c_int, set: *const SigSet, old: *mut SigSet) -> c_int;
 }
 
-/// Runs `call` again for as long as a signal interrupts it.
 fn retry_interrupted<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     loop {
         match call() {
@@ -237,6 +295,7 @@ const _: () = {
     assert!(size_of::<MsgHdr>() == 56);
     assert!(size_of::<PollFd>() == 8);
     assert!(size_of::<Timespec>() == 16);
+    assert!(size_of::<SigSet>() == 128);
 };
 
 impl MsgHdr {
@@ -373,16 +432,35 @@ fn whole_millis(wait: Duration) -> c_int {
     c_int::try_from(millis).unwrap_or(c_int::MAX)
 }
 
+/// `sigset_t`: 1024 bits in glibc and in musl, of which the kernel uses 64.
+#[repr(C)]
+struct SigSet([c_ulong; SIGSET_WORDS]);
+
+const SIGSET_WORDS: usize = 128 / size_of::<c_ulong>();
+
 #[repr(C)]
 struct Timespec {
     seconds: c_long,
     nanoseconds: c_long,
 }
 
+fn monotonic_nanos() -> i128 {
+    let mut now = Timespec {
+        seconds: 0,
+        nanoseconds: 0,
+    };
+    // SAFETY: `now` is a `timespec` that lives until the call returns. `CLOCK_MONOTONIC` always
+    // exists, so the call cannot fail.
+    unsafe { clock_gettime(CLOCK_MONOTONIC, &raw mut now) };
+    i128::from(now.seconds) * 1_000_000_000 + i128::from(now.nanoseconds)
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Seek, Write};
     use std::os::fd::AsFd;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Command, Output};
 
     use super::*;
 
@@ -507,5 +585,110 @@ mod tests {
         let before = monotonic_millis();
         std::thread::sleep(Duration::from_millis(5));
         assert!(monotonic_millis().wrapping_sub(before) >= 5);
+    }
+
+    #[test]
+    fn the_microsecond_clock_counts_the_same_time() {
+        let micros = monotonic_micros();
+        let millis = monotonic_millis();
+        let micros_as_millis = u32::try_from((micros / 1000) & u64::from(u32::MAX)).unwrap();
+        assert!(millis.wrapping_sub(micros_as_millis) < 1000);
+    }
+
+    /// Set in the child process [`in_child`] starts.
+    const SIGPIPE_CHILD: &str = "LETME_SYS_SIGPIPE_CHILD";
+    const SIG_DFL: usize = 0;
+
+    unsafe extern "C" {
+        fn signal(signal: c_int, handler: usize) -> usize;
+    }
+
+    /// Runs the ignored test `name` of this module in a child process of this test binary, which
+    /// sets `SIGPIPE` to `SIG_DFL` first, as a C or Python host leaves it. The setting is the whole
+    /// process's, so this process cannot make it while other tests run.
+    fn in_child(name: &str) -> Output {
+        let test = format!("linux::tests::{name}");
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--ignored", "--nocapture"])
+            .env(SIGPIPE_CHILD, "1")
+            .output()
+            .unwrap()
+    }
+
+    /// Only in the child: elsewhere `SIGPIPE` stays ignored, as Rust's runtime sets it.
+    fn let_sigpipe_end_the_child() {
+        if std::env::var_os(SIGPIPE_CHILD).is_some() {
+            // SAFETY: `SIG_DFL` installs no handler.
+            unsafe { signal(SIGPIPE, SIG_DFL) };
+        }
+    }
+
+    #[test]
+    fn writes_to_a_closed_reader_fail_where_sigpipe_ends_the_process() {
+        let killed = in_child("a_write_to_a_closed_pipe_raises_sigpipe");
+        assert_eq!(killed.status.signal(), Some(SIGPIPE), "{killed:?}");
+        let survivors = [
+            "a_send_to_a_closed_socket_fails",
+            "a_write_to_a_closed_pipe_fails_on_a_thread_that_blocks_sigpipe",
+        ];
+        for name in survivors {
+            let child = in_child(name);
+            let report = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success(), "{name}: {child:?}");
+            assert!(report.contains("1 passed"), "{name} did not run: {report}");
+        }
+    }
+
+    #[test]
+    #[ignore = "runs in the child process of the test of writes to a closed reader"]
+    fn a_write_to_a_closed_pipe_raises_sigpipe() {
+        let_sigpipe_end_the_child();
+        let (reader, mut writer) = pipe().unwrap();
+        drop(reader);
+        let _ended_the_child = writer.write_all(b"lost");
+    }
+
+    #[test]
+    #[ignore = "runs in the child process of the test of writes to a closed reader"]
+    fn a_send_to_a_closed_socket_fails() {
+        let_sigpipe_end_the_child();
+        let (left, right) = UnixStream::pair().unwrap();
+        drop(right);
+        let error = send_all(&left, b"lost").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    #[ignore = "runs in the child process of the test of writes to a closed reader"]
+    fn a_write_to_a_closed_pipe_fails_on_a_thread_that_blocks_sigpipe() {
+        let_sigpipe_end_the_child();
+        let failed = std::thread::spawn(|| {
+            block_sigpipe();
+            let (reader, mut writer) = pipe().unwrap();
+            drop(reader);
+            writer.write_all(b"lost").unwrap_err().kind()
+        });
+        assert_eq!(failed.join().unwrap(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn a_send_goes_whole() {
+        let (left, mut right) = UnixStream::pair().unwrap();
+        let bytes = vec![7; 1 << 20];
+        let reader = std::thread::spawn(move || {
+            let mut read = Vec::new();
+            right.read_to_end(&mut read).unwrap();
+            read
+        });
+        send_all(&left, &bytes).unwrap();
+        drop(left);
+        assert_eq!(reader.join().unwrap(), bytes);
+    }
+
+    #[test]
+    fn an_abstract_name_nobody_listens_on_refuses() {
+        let name = format!("letme-sys-test-{}-unheard", std::process::id());
+        let error = connect_abstract(name.as_bytes()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
     }
 }

@@ -13,8 +13,10 @@ mod pointer;
 mod fake_server;
 
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use super::sync::lock;
 use super::{Backends, Clipboard, Focus, Keyboard, Pointer};
 use crate::Result;
 use crate::proto::wayland::interface;
@@ -23,8 +25,9 @@ use connection::Connection;
 /// The capabilities share one connection; the clipboard owner opens its own.
 type Shared = Arc<Mutex<Connection>>;
 
-/// Each capability whose globals the compositor offers.
-pub(crate) fn connect(socket: &Path) -> Result<Backends> {
+/// Each capability whose globals the compositor offers. `focus_wait` is how long the compositor
+/// may take to activate a window.
+pub(crate) fn connect(socket: &Path, focus_wait: Duration) -> Result<Backends> {
     let mut connection = Connection::open(socket)?;
     let seat = connection.bind(interface::SEAT)?;
     let keyboard_manager = connection.bind(interface::VIRTUAL_KEYBOARD_MANAGER)?;
@@ -57,7 +60,7 @@ pub(crate) fn connect(socket: &Path) -> Result<Backends> {
     };
     let focus = match seat {
         Some(seat) if toplevels => {
-            let focus = focus::WaylandFocus::new(Arc::clone(&shared), seat);
+            let focus = focus::WaylandFocus::new(Arc::clone(&shared), seat, focus_wait);
             Some(Box::new(focus) as Box<dyn Focus>)
         }
         _ => None,
@@ -79,8 +82,4 @@ pub(crate) fn connect(socket: &Path) -> Result<Backends> {
         focus,
         clipboard,
     })
-}
-
-fn lock(shared: &Shared) -> MutexGuard<'_, Connection> {
-    shared.lock().unwrap_or_else(PoisonError::into_inner)
 }

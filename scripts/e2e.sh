@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # usage: scripts/e2e.sh <desktop> [--reference] [--watch | --shell] [name]
-# Runs the end-to-end tests on a desktop (x11, sway, darling) in a container, against the letme
-# built from this checkout, or with --reference against tests/e2e/reference/<desktop>, x11's for
-# darling. A name runs only the tests whose name contains it. Each failed test leaves the screen in
+# Runs the end-to-end tests on a desktop (x11, sway, ei, gnome, kde, darling) in a container,
+# against the letme built from this checkout, or with --reference against
+# tests/e2e/reference/<desktop>, x11's for darling. ei is libei's demo EIS server; it and darling
+# have no screen to show, and gnome and kde have no reference and no screen either. A name runs
+# only the tests whose name contains it. Each failed test leaves the screen in
 # target/e2e/<desktop>/<test>.png. --watch shows the screen in a VNC viewer while the tests run;
 # --shell starts the desktop with a shell on it instead, to run letme by hand.
 set -euo pipefail
@@ -38,9 +40,34 @@ case $desktop in
         options=(--cap-add SYS_ADMIN --tmpfs /root:rw,exec,size=3g)
         tests=(/e2e/darling/tests.sh)
         ;;
+    ei)
+        if [ "$mode" != test ]; then
+            echo "ei has no screen to show" >&2
+            exit 2
+        fi
+        image=letme-ei
+        context=tests/e2e/ei
+        reference=ei
+        build=(cargo build --locked --quiet)
+        letme=target/debug/letme
+        options=()
+        tests=(/e2e/ei/tests.sh)
+        ;;
+    gnome | kde)
+        if [ "$mode" != test ] || $use_reference; then
+            echo "$desktop has no screen to show and no reference" >&2
+            exit 2
+        fi
+        image=letme-$desktop
+        context=tests/e2e/$desktop
+        build=(cargo build --locked --quiet)
+        letme=target/debug/letme
+        options=()
+        tests=(/e2e/tests.sh "$desktop")
+        ;;
     *)
         if [ ! -e "tests/e2e/reference/$desktop" ]; then
-            echo "no desktop $desktop: x11, sway or darling" >&2
+            echo "no desktop $desktop: x11, sway, ei, gnome, kde or darling" >&2
             exit 2
         fi
         image=letme-e2e
@@ -71,8 +98,7 @@ find "$out" -maxdepth 1 \( -name '*.png' -o -name vnc.sock \) -delete
 
 podman build --quiet --tag "$image" "$context" >/dev/null
 
-# Opens TigerVNC's viewer once the desktop serves its screen. The socket keeps the container off
-# the network.
+# The viewer reaches the desktop through a socket, so the container needs no network.
 open_viewer() {
     local socket=$PWD/$out/vnc.sock
     if ! command -v vncviewer >/dev/null; then

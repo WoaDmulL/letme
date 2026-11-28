@@ -1,11 +1,14 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use crate::proto::x11::{self as proto, Event, Packet, Property, Setup, SetupReply, XError};
+use crate::backend::{stream, timing};
+use crate::proto::x11::{
+    self as proto, Event, Packet, Property, Setup, SetupReply, Socket, XError,
+};
 use crate::{Error, ProtocolError, Result};
 
 /// What [`crate::backend::select`] read from the environment and the host.
@@ -28,6 +31,8 @@ pub(crate) struct Connection {
     buffer: Vec<u8>,
     events: VecDeque<Event>,
     atoms: HashMap<String, u32>,
+    /// How long a request waits for its reply: [`timing::DISPLAY_REPLY`], shorter in tests.
+    reply_wait: Duration,
 }
 
 impl Connection {
@@ -36,13 +41,13 @@ impl Connection {
             let message = format!("DISPLAY={:?} is not a local X11 display", settings.display);
             Error::Connect(io::Error::new(io::ErrorKind::InvalidInput, message))
         })?;
-        let mut stream = UnixStream::connect(&display.socket).map_err(Error::Connect)?;
+        let stream = connect(&display.sockets).map_err(Error::Connect)?;
         let cookie = settings
             .authority
             .as_ref()
             .and_then(|path| fs::read(path).ok())
             .and_then(|file| proto::find_cookie(&file, display.number, &settings.hostname));
-        let setup = handshake(&mut stream, cookie.as_deref())?;
+        let setup = handshake(&stream, cookie.as_deref(), timing::DISPLAY_REPLY)?;
         let root = *setup
             .roots
             .get(usize::from(display.screen))
@@ -59,6 +64,7 @@ impl Connection {
             buffer: Vec::new(),
             events: VecDeque::new(),
             atoms: HashMap::new(),
+            reply_wait: timing::DISPLAY_REPLY,
         })
     }
 
@@ -93,18 +99,25 @@ impl Connection {
 
     /// Sends a request built by [`crate::proto::x11`]; `None` means it was too long to build.
     pub(crate) fn send(&mut self, request: Option<Vec<u8>>) -> Result<u16> {
-        let request = request
-            .filter(|bytes| bytes.len() <= self.setup.max_request_bytes)
-            .ok_or_else(|| {
-                Error::Protocol(ProtocolError::new(
-                    "the X server cannot take a request this long",
-                ))
-            })?;
-        self.stream
-            .write_all(&request)
-            .map_err(Error::Disconnected)?;
+        let request = self.fitting(request)?;
+        letme_sys::send_all(&self.stream, &request).map_err(Error::Disconnected)?;
         self.sequence = self.sequence.wrapping_add(1);
         Ok(self.sequence)
+    }
+
+    /// Sends the requests in one write. The kernel queues a write of a few hundred bytes to a
+    /// Unix socket whole, so the server gets all of them or none, even when a signal ends the
+    /// process during the write.
+    pub(crate) fn send_together(&mut self, requests: Vec<Option<Vec<u8>>>) -> Result<()> {
+        let mut bytes = Vec::new();
+        let mut sequence = self.sequence;
+        for request in requests {
+            bytes.extend_from_slice(&self.fitting(request)?);
+            sequence = sequence.wrapping_add(1);
+        }
+        letme_sys::send_all(&self.stream, &bytes).map_err(Error::Disconnected)?;
+        self.sequence = sequence;
+        Ok(())
     }
 
     pub(crate) fn call(&mut self, request: Option<Vec<u8>>) -> Result<Vec<u8>> {
@@ -126,6 +139,22 @@ impl Connection {
         let atom = proto::read_atom(&reply).ok_or_else(unreadable)?;
         self.atoms.insert(name.to_owned(), atom);
         Ok(atom)
+    }
+
+    pub(crate) fn atom_name(&mut self, atom: u32) -> Result<String> {
+        for (name, &known) in &self.atoms {
+            if known == atom {
+                return Ok(name.clone());
+            }
+        }
+        let reply = self.call(proto::get_atom_name(atom))?;
+        let name = proto::read_atom_name(&reply).ok_or_else(unreadable)?;
+        self.atoms.insert(name.clone(), atom);
+        Ok(name)
+    }
+
+    pub(crate) fn max_request_bytes(&self) -> usize {
+        self.setup.max_request_bytes
     }
 
     pub(crate) fn property(
@@ -180,6 +209,16 @@ impl Connection {
         }
     }
 
+    fn fitting(&self, request: Option<Vec<u8>>) -> Result<Vec<u8>> {
+        request
+            .filter(|bytes| bytes.len() <= self.setup.max_request_bytes)
+            .ok_or_else(|| {
+                Error::Protocol(ProtocolError::new(
+                    "the X server cannot take a request this long",
+                ))
+            })
+    }
+
     fn get_property(
         &mut self,
         window: u32,
@@ -208,10 +247,15 @@ impl Connection {
     }
 
     /// The server's answer to the request numbered `sequence`. An error for an earlier request
-    /// without a reply is reported here, as the first moment the caller can hear of it.
+    /// without a reply is reported here, as the first moment the caller can hear of it. A server
+    /// that does not answer in time is [`Error::Disconnected`], so the next call connects again.
     fn answer(&mut self, sequence: u16) -> Result<Answer<Vec<u8>>> {
+        let deadline = timing::deadline(self.reply_wait);
         loop {
-            let packet = self.read_packet(None)?.ok_or_else(unreadable)?;
+            let packet = self.read_packet(Some(deadline))?.ok_or_else(|| {
+                let message = "the X server did not answer in time";
+                Error::Disconnected(io::Error::new(io::ErrorKind::TimedOut, message))
+            })?;
             match proto::read_packet(&packet).ok_or_else(unreadable)? {
                 Packet::Reply { sequence: answered } if answered == sequence => {
                     return Ok(Answer::Reply(packet));
@@ -241,47 +285,59 @@ impl Connection {
         Ok(Some(self.buffer.drain(..length).collect()))
     }
 
-    /// Reads until the buffer holds `length` bytes. `false` when `deadline` passes first; the
-    /// bytes read so far stay for the next call, so a timeout never splits a packet.
     fn fill(&mut self, length: usize, deadline: Option<Instant>) -> Result<bool> {
-        let mut chunk = [0; 4096];
-        while self.buffer.len() < length {
-            let timeout = match deadline {
-                Some(deadline) => match deadline.checked_duration_since(Instant::now()) {
-                    Some(left) if !left.is_zero() => Some(left),
-                    _ => return Ok(false),
-                },
-                None => None,
-            };
-            self.stream
-                .set_read_timeout(timeout)
-                .map_err(Error::Disconnected)?;
-            match self.stream.read(&mut chunk) {
-                Ok(0) => return Err(Error::Disconnected(io::ErrorKind::UnexpectedEof.into())),
-                Ok(count) => self
-                    .buffer
-                    .extend_from_slice(chunk.get(..count).unwrap_or(&[])),
-                Err(error) if is_timeout_or_interrupt(&error) => {}
-                Err(error) => return Err(Error::Disconnected(error)),
-            }
-        }
-        Ok(true)
+        let socket = &self.stream;
+        stream::fill(socket, &mut self.buffer, length, deadline, |chunk| {
+            let mut reader = socket;
+            reader.read(chunk)
+        })
     }
 }
 
-fn handshake(stream: &mut UnixStream, cookie: Option<&[u8]>) -> Result<Setup> {
+/// The first of `sockets` that takes the connection. As in libxcb, one that does not exist or
+/// refuses gives way to the next, and any other error ends the search; a system without abstract
+/// sockets gives way too.
+fn connect(sockets: &[Socket]) -> io::Result<UnixStream> {
+    let mut last = io::Error::new(io::ErrorKind::NotFound, "the display names no socket");
+    for socket in sockets {
+        let connected = match socket {
+            Socket::Abstract(name) => letme_sys::connect_abstract(name),
+            Socket::Path(path) => UnixStream::connect(path),
+        };
+        match connected {
+            Ok(stream) => return Ok(stream),
+            Err(error) if gives_way(&error) => last = error,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last)
+}
+
+fn gives_way(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused | io::ErrorKind::Unsupported
+    )
+}
+
+/// `wait` limits each read of the server's answer.
+fn handshake(stream: &UnixStream, cookie: Option<&[u8]>, wait: Duration) -> Result<Setup> {
     let (name, data): (&[u8], &[u8]) = match cookie {
         Some(cookie) => (b"MIT-MAGIC-COOKIE-1", cookie),
         None => (&[], &[]),
     };
     let request = proto::setup_request(name, data).ok_or_else(unreadable)?;
-    stream.write_all(&request).map_err(Error::Connect)?;
+    letme_sys::send_all(stream, &request).map_err(Error::Connect)?;
+    stream
+        .set_read_timeout(Some(wait))
+        .map_err(Error::Connect)?;
+    let mut reader = stream;
     let mut head = [0; 8];
-    stream.read_exact(&mut head).map_err(Error::Connect)?;
+    reader.read_exact(&mut head).map_err(no_setup)?;
     let mut reply = head.to_vec();
     reply.resize(proto::setup_length(head).ok_or_else(unreadable)?, 0);
     if let Some(rest) = reply.get_mut(head.len()..) {
-        stream.read_exact(rest).map_err(Error::Connect)?;
+        reader.read_exact(rest).map_err(no_setup)?;
     }
     match proto::read_setup(&reply).ok_or_else(unreadable)? {
         SetupReply::Accepted(setup) => Ok(setup),
@@ -295,11 +351,12 @@ fn handshake(stream: &mut UnixStream, cookie: Option<&[u8]>) -> Result<Setup> {
     }
 }
 
-fn is_timeout_or_interrupt(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
-    )
+fn no_setup(error: io::Error) -> Error {
+    if stream::is_timeout(&error) {
+        let message = "the X server did not answer the connection setup in time";
+        return Error::Connect(io::Error::new(io::ErrorKind::TimedOut, message));
+    }
+    Error::Connect(error)
 }
 
 fn unreadable() -> Error {
@@ -359,6 +416,7 @@ impl Connection {
             buffer: Vec::new(),
             events: VecDeque::new(),
             atoms: HashMap::new(),
+            reply_wait: timing::DISPLAY_REPLY,
         }
     }
 }
@@ -366,12 +424,14 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use std::io::Write;
+    use std::sync::{Arc, Mutex};
 
     use super::super::fake_server::{self, BAD_WINDOW, ROOT, error, selection_notify};
     use super::*;
     use crate::backend::timing;
 
     const CREATE_WINDOW: u8 = 1;
+    const GET_ATOM_NAME: u8 = 17;
     const GET_PROPERTY: u8 = 20;
 
     fn rejection<T: std::fmt::Debug>(result: Result<T>) -> ProtocolError {
@@ -407,6 +467,28 @@ mod tests {
     }
 
     #[test]
+    fn an_atom_name_is_asked_once_and_never_for_an_interned_atom() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&asked);
+        let mut connection = fake_server::serve(move |request, atoms| {
+            atoms.get("image/png");
+            match request.opcode {
+                GET_ATOM_NAME => {
+                    log.lock().unwrap().push(request.word(0));
+                    atoms.name_reply(request.sequence, request.word(0))
+                }
+                _ => Vec::new(),
+            }
+        });
+        let targets = connection.atom("TARGETS").unwrap();
+        assert_eq!(connection.atom_name(targets).unwrap(), "TARGETS");
+        let png = targets + 1;
+        assert_eq!(connection.atom_name(png).unwrap(), "image/png");
+        assert_eq!(connection.atom_name(png).unwrap(), "image/png");
+        assert_eq!(*asked.lock().unwrap(), [png]);
+    }
+
+    #[test]
     fn a_closed_window_has_no_properties() {
         let mut connection = fake_server::serve(|request, _| {
             error(request.sequence, BAD_WINDOW, 0x222, request.opcode)
@@ -430,5 +512,37 @@ mod tests {
             property: 4,
         };
         assert_eq!(connection.next_event(None).unwrap(), Some(expected));
+    }
+
+    #[test]
+    fn a_server_that_never_answers_ends_the_connection() {
+        let (mut connection, _server) = fake_server::pair();
+        connection.reply_wait = timing::SILENT_SERVER_REPLY;
+        let result = connection.sync();
+        assert!(matches!(result, Err(Error::Disconnected(_))), "{result:?}");
+    }
+
+    #[test]
+    fn a_server_that_never_answers_the_setup_is_not_connected() {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let result = handshake(&client, None, timing::SILENT_SERVER_REPLY);
+        let Err(Error::Connect(error)) = result else {
+            panic!("expected a failed connect, got {result:?}");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn an_abstract_socket_nobody_listens_on_gives_way_to_the_socket_file() {
+        let dir = std::env::temp_dir().join(format!("letme-x11-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("X0");
+        let _stale = fs::remove_file(&file);
+        let _listener = std::os::unix::net::UnixListener::bind(&file).unwrap();
+        let unheard = format!("letme-x11-test-{}-unheard", std::process::id());
+        let sockets = [Socket::Abstract(unheard.into_bytes()), Socket::Path(file)];
+        let connected = connect(&sockets);
+        fs::remove_dir_all(dir).unwrap();
+        connected.unwrap();
     }
 }

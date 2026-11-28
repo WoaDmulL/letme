@@ -1,6 +1,7 @@
 use super::connection::{Event, unreadable};
 use super::{Connection, Shared, lock};
 use crate::backend::{Direction, Pointer};
+use crate::proto::evdev;
 use crate::proto::wayland::input::{self, Axis, State};
 use crate::proto::wayland::{interface, output};
 use crate::{Button, Error, ProtocolError, Result};
@@ -95,7 +96,8 @@ impl Pointer for WaylandPointer {
             Direction::Release => State::Released,
         };
         let time = letme_sys::monotonic_millis();
-        self.frame([input::button(self.pointer, time, evdev_code(button), state)])
+        let code = evdev::button_code_u32(button);
+        self.frame([input::button(self.pointer, time, code, state)])
     }
 
     fn scroll(&mut self, dx: i32, dy: i32) -> Result<()> {
@@ -208,17 +210,6 @@ fn bounding_box(outputs: impl IntoIterator<Item = OutputBox>) -> Option<Layout> 
         width: u32::try_from(right.checked_sub(left)?).ok()?,
         height: u32::try_from(bottom.checked_sub(top)?).ok()?,
     })
-}
-
-/// The Linux input codes `BTN_LEFT` to `BTN_EXTRA`.
-fn evdev_code(button: Button) -> u32 {
-    match button {
-        Button::Left => 0x110,
-        Button::Right => 0x111,
-        Button::Middle => 0x112,
-        Button::Back => 0x113,
-        Button::Forward => 0x114,
-    }
 }
 
 #[cfg(test)]

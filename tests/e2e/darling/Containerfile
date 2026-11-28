@@ -1,6 +1,6 @@
 # Darling (macOS 11 on Linux), Xvfb for Darling's AppKit, and Rust with the x86_64-apple-darwin
 # target. letme links against Darling's own frameworks, so no Apple SDK is needed.
-# Ubuntu 24.04: the release ships its packages for noble only.
+# Ubuntu 24.04: Darling's release ships its packages for noble only.
 FROM docker.io/library/ubuntu:24.04@sha256:9a04f13b3f80ef056361e30868593b1cfd2279fe19e4081cb93a90bf56819d6a
 
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -17,7 +17,7 @@ RUN --mount=type=tmpfs,target=/debs \
         ./darling-cli-python2-common_*.deb ./darling-gui_*.deb ./darling-cli-devenv-gui-common_*.deb \
         ./darling-iokitd_*.deb ./darling-iosurface_*.deb
 
-# The same Rust as the maintainer's host, so clippy reports the same lints.
+# Rust pinned to 1.98.0, so clippy here reports the same lints as `just check`.
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
 RUN --mount=type=tmpfs,target=/rustup \
     curl -fsSL -o /rustup/rustup-init \

@@ -13,24 +13,27 @@ written in Rust with no third-party dependencies.
 
 - `type` writes any Unicode text, whatever keyboard layout is active. The end-to-end tests type
   `héllo wörld ñ € 🎉`, 200 CJK characters, text with a Russian layout active on X11, and text
-  into X11 apps under XWayland.
-- On Wayland, `letme` sends `ctrl+s` on the S key and `!` as `shift+1`, as a US keyboard does.
-  Apps that read key codes rather than characters, such as VS Code shortcuts or a browser's
-  `KeyboardEvent.code`, see the usual keys.
-- `paste` puts the text on the clipboard and presses Ctrl+V (Cmd+V on macOS). On X11 and Wayland
-  it returns once the app has read the text, so the next step needs no `sleep`. For long text it
-  is much faster than `type`. `copy` and `read` take any MIME type.
-- `focus` finds a window by title, class or process id (not on Wayland) and returns once that
-  window is active, so the next `type` goes to it. If the window manager refuses, `focus` fails
-  with `NotActivated`.
-- On Wayland, `move` takes a position on any monitor. A position off every monitor, such as a gap
-  between two, fails with `OutOfRange`.
+  into X11 apps under XWayland. On GNOME it types only the layout's characters.
+- On Wayland, `letme` sends `ctrl+s` on the S key and `!` as `shift+1`: on Sway as a US keyboard
+  does, on GNOME and KDE on the keys of the active layout. Apps that read key codes rather than
+  characters, such as VS Code shortcuts or a browser's `KeyboardEvent.code`, see the usual keys.
+- `paste` puts the text on the clipboard and presses Ctrl+V (Cmd+V on macOS, Ctrl+Shift+V in an
+  X11 terminal). On X11 and Wayland it returns once the app has read the text, so the next step
+  needs no `sleep`. `insert` types short text and pastes the rest, then puts the clipboard back.
+- `focus` finds a window by title, class or process id (not on Sway) and returns once that window
+  is active, so the next `type` goes to it. If the window manager refuses, `focus` fails with
+  `NotActivated`.
+- On X11, Windows and macOS, keys, clicks and scrolling wait until you let go of the hotkey that
+  started them, so a held Super does not turn `v` into Super+V. After 2 seconds they fail with
+  `ModifierHeld`.
+- On Wayland and Windows, `move` takes a position on any monitor. A position off every monitor,
+  such as a gap between two, fails with `OutOfRange`.
 - What works differs between platforms. `LetMe::can` asks what the desktop supports, and every
   failure is a `letme::Error` variant a program can match, such as `NoWindow`,
   `Unsupported(Capability)` or `NotPermitted`.
-- It uses no third-party crates and links no X11 or Wayland library: it implements both protocols
-  itself, over Unix sockets. Only `letme-sys`, in the same repository, has `unsafe` code, for the
-  few system calls `std` lacks.
+- It uses no third-party crates and links no X11, Wayland, D-Bus or libei library: it implements
+  these protocols itself, over Unix sockets. Only `letme-sys`, in the same repository, has
+  `unsafe` code, for the few system calls `std` lacks.
 
 `letme` only sends input, to the desktop it runs on. It does not record keys, listen for hotkeys
 or take screenshots.
@@ -41,23 +44,23 @@ or take screenshots.
 |---|---|---|---|---|---|
 | X11 | tested | tested | tested | tested | nothing |
 | Sway | tested | tested | tested, no `--pid` | tested | nothing |
+| KDE Plasma | tested | tested | tested | tested | permission, asked for in a dialog |
+| GNOME | tested, the layout's characters only | tested | no | tested | permission, asked for in a dialog |
 | Hyprland, niri, Qtile on Wayland | untested | untested | untested, no `--pid` | untested | nothing |
+| Windows | tested under Wine | tested under Wine | tested under Wine | tested under Wine | nothing; an elevated window needs `letme` elevated too |
 | macOS | written | written | written | tested under Darling | the Accessibility permission |
+| Other Linux desktops, with `LETME_UINPUT=1` | written, US keys or a keymap file's | written, buttons and wheel only | no | no | write access to `/dev/uinput` |
 
 "Tested" means the end-to-end tests pass. They run locally in a container, not in CI: on Xvfb
-with openbox, and on headless Sway 1.12 with XWayland, against a recorder window that logs every
-event. Hyprland, niri and Qtile implement the same Wayland protocols as Sway. Darling is a macOS
-emulation layer on Linux; the macOS code has not run on a real Mac.
+with openbox, on headless Sway 1.12 with XWayland, on headless mutter 51.1, and on KWin 6.8.3 with
+a virtual output, against a recorder window that logs every event. On GNOME and KDE the tests
+grant the permission beforehand. Hyprland, niri and Qtile implement the same Wayland protocols as
+Sway. Darling and Wine run macOS and Windows programs on Linux. The macOS code has not run on a
+real Mac, and the Windows code has not run on Windows.
 
-From the command line, `copy` does not keep the clipboard yet: see [limitations](#limitations).
+On Wayland, `paste` cannot tell a terminal from other windows: see [limitations](#limitations).
 
-Planned:
-
-- Windows.
-- KDE Plasma and GNOME, through the RemoteDesktop portal, which asks for permission in a dialog.
-  GNOME will have no `focus`.
-- A fallback for other Wayland compositors through `/dev/uinput`, which needs access to that
-  device.
+Planned: `focus` on GNOME, through a GNOME Shell extension.
 
 ## Compared with other tools
 
@@ -65,7 +68,7 @@ From each tool's docs, source and issue tracker, as of 2026-11-27:
 
 | Tool | Form | Runs on | Typing | Pointer | Focus | Clipboard | Needs | Latest release |
 |---|---|---|---|---|---|---|---|---|
-| `letme` | CLI, Rust library | X11, Sway: tested. Hyprland, niri, Qtile: untested. macOS: written | any Unicode | absolute, relative; any monitor on Wayland | title, class, pid (no pid on Wayland); waits, fails if refused | any type | nothing; Accessibility on macOS | 0.1, git only |
+| `letme` | CLI, Rust library | X11, Sway, KDE, GNOME: tested. Windows: tested under Wine. Hyprland, niri, Qtile: untested. macOS, other Linux desktops through uinput: written | any Unicode; the layout's characters on GNOME; US ASCII or a keymap file's through uinput | absolute, relative; any monitor on Wayland and Windows; buttons and wheel only through uinput | title, class, pid (no pid on Sway, none on GNOME); waits, fails if refused | any type | nothing; a portal dialog on KDE, GNOME; Accessibility on macOS; `/dev/uinput` access for uinput | 0.1, git only |
 | xdotool | CLI, C library | X11; XWayland apps | any Unicode | absolute, relative | title, class, pid; can wait | no | libX11, libXtst, libxkbcommon | 4.20260303.1, 2026-03 |
 | xclip | CLI | X11 | no | no | no | any type, one per run | libX11, libXmu | 0.13, 2016-09 |
 | wtype | CLI | compositors with virtual-keyboard: Sway, Hyprland, niri, COSMIC; not GNOME or KDE | any Unicode | no | no | no | libwayland, libxkbcommon | 0.5, 2026-10 |
@@ -85,8 +88,7 @@ From each tool's docs, source and issue tracker, as of 2026-11-27:
 
 ## Quick start
 
-You need Rust 1.85 or newer, and for now Linux with X11 or Sway: see
-[where it works](#where-it-works).
+You need Rust 1.85 or newer, and a platform from [where it works](#where-it-works).
 
 ```sh
 cargo install --git https://github.com/WoaDmulL/letme
@@ -113,14 +115,19 @@ letme press enter
 | Command | What it does |
 |---|---|
 | `letme type "héllo"` | Types the text. |
-| `letme paste "a long text"` | Pastes the text through the clipboard, faster than typing it. |
+| `letme paste "a long text"` | Pastes the text through the clipboard, faster than typing it. `--keys ctrl+shift+v` presses other keys. |
+| `letme insert "text"` | Types short text, pastes the rest and puts the clipboard back. |
 | `letme press ctrl+shift+t` | Presses a key combination. `control` does the same. |
 | `letme move 640 400` | Moves the pointer. `--by` moves it from where it is. |
 | `letme click right` | Clicks `left` (the default), `middle`, `right`, `back` or `forward`. |
 | `letme scroll 0 3` | Scrolls by wheel steps; positive is right and down. |
 | `letme focus --class firefox` | Activates a window by `--class`, `--title` or `--pid`. |
-| `letme copy < file` | Puts stdin on the clipboard. `--mime image/png` for other types. |
+| `letme copy < file` | Puts stdin on the clipboard. `--mime image/png` for other types; `--foreground` below. |
 | `letme read > file` | Writes the clipboard to stdout. `--mime` picks the type. |
+
+On X11 and Wayland, `copy`, `paste` and `insert` leave a `letme` process in the background that
+serves the clipboard until another program copies; `copy --foreground` serves it itself. On GNOME
+that process also keeps the remote desktop session and its screen-sharing indicator.
 
 A key combination is modifiers and one key, joined by `+`:
 
@@ -145,7 +152,7 @@ letme: not a key combination: "ctrl+"
 letme = { git = "https://github.com/WoaDmulL/letme" }
 ```
 
-```rust
+```rust,no_run
 use letme::{LetMe, Window};
 
 fn main() -> letme::Result<()> {
@@ -162,7 +169,7 @@ connection you own.
 
 Each failure is a variant of `letme::Error`, so a program can react to it:
 
-```rust
+```rust,no_run
 use letme::{Error, LetMe, Window};
 
 fn main() -> letme::Result<()> {
@@ -179,7 +186,7 @@ fn main() -> letme::Result<()> {
 
 The clipboard holds text or any other type. This pastes the clipboard's text in upper case:
 
-```rust
+```rust,no_run
 use letme::LetMe;
 
 fn main() -> letme::Result<()> {
@@ -190,17 +197,43 @@ fn main() -> letme::Result<()> {
 }
 ```
 
+`LetMe::insert_with` always types or always pastes, and `LetMe::clear_clipboard` empties the
+clipboard.
+
 `LetMe::can(Capability::Focus)` tells you whether the desktop offers a capability before you
 rely on it.
 
+`Options` sets the name KDE shows in its dialog, how long the permission lasts, the waits, uinput
+and paste keys. Pass it to `LetMe::configure` before the first call, or to `Session::connect_with`:
+
+```rust,no_run
+use letme::{LetMe, Options, Persist};
+
+fn main() -> letme::Result<()> {
+    LetMe::configure(Options::from_env().app_name("notes-sync").persist(Persist::WhileRunning))?;
+    LetMe::paste("hello")?;
+    Ok(())
+}
+```
+
 ## Limitations
 
-- On X11 and Wayland the clipboard empties when the program that copied exits. `letme copy`
-  exits right away, so it does not keep the clipboard yet. The library keeps it while your
-  program runs, and `letme paste` waits until the app has read it.
-- On X11, with Caps Lock on, `type` writes letters in the opposite case.
+- On Wayland, `paste` cannot tell whether the window is a terminal. Use
+  `paste --keys ctrl+shift+v` there.
+- On GNOME and KDE, the desktop asks in a dialog whether `letme` may control it, and the first
+  call waits up to two minutes for the answer. `letme` keeps the portal's restore token in
+  `$XDG_STATE_HOME/letme/restore-token`, so later commands may skip the dialog.
+- On GNOME, `type` fails with `NoKeycode` on a character the keyboard layout lacks, and `insert`
+  pastes text with such characters. On KDE, `press` refuses a shortcut on such a character.
 - A window manager can refuse to activate a window. qtile refuses for a hidden scratchpad.
   `focus` then fails with "the window manager did not activate the window".
+- On Windows, input fails with `Blocked` while a UAC prompt or the lock screen is up.
+- On macOS and Windows, `paste` cannot tell when the app has read the text, so it waits 300 ms.
+- Through `/dev/uinput`, `letme` cannot read the keyboard layout. It types a US keyboard's keys, or
+  those of the XKB keymap file `LETME_UINPUT_KEYMAP` names, and assumes Caps Lock is off.
+- On X11 and Wayland the library keeps the clipboard only while your program runs.
+  `LetMe::keep_clipboard` waits until another program copies.
+- A clipboard manager keeps its own copy of what `clear_clipboard` empties, and may put it back.
 
 ## Contributing
 

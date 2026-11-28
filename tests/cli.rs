@@ -27,6 +27,16 @@ fn help_prints_the_usage_and_succeeds() {
 }
 
 #[test]
+fn version_prints_the_version_and_succeeds() {
+    for flag in ["--version", "-V"] {
+        let output = letme(&[flag]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        let expected = format!("letme {}\n", env!("CARGO_PKG_VERSION"));
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+    }
+}
+
+#[test]
 fn arguments_that_match_no_command_print_the_usage_and_exit_2() {
     for args in [&[][..], &["bogus"], &["type"], &["focus", "firefox"]] {
         let output = letme(args);
@@ -63,10 +73,13 @@ fn without_a_backend_every_command_names_the_capability_and_exits_1() {
         (&["press", "ctrl+t"], "keyboard"),
         (&["control", "ctrl+t"], "keyboard"),
         (&["paste", "hi"], "clipboard"),
+        (&["paste", "--keys", "ctrl+shift+v", "hi"], "clipboard"),
+        (&["insert", "hi"], "keyboard"),
         (&["move", "1", "2"], "pointer"),
         (&["click"], "pointer"),
         (&["focus", "--class", "firefox"], "window focus"),
         (&["copy"], "clipboard"),
+        (&["copy", "--foreground"], "clipboard"),
         (&["read"], "clipboard"),
     ];
     for (args, capability) in cases {

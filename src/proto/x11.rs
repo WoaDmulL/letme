@@ -7,7 +7,7 @@ mod request;
 mod setup;
 
 pub(crate) use authority::find_cookie;
-pub(crate) use display::parse_display;
+pub(crate) use display::{Socket, parse_display};
 pub(crate) use packet::{Event, Packet, SelectionRequest, XError, packet_length, read_packet};
 pub(crate) use request::*;
 pub(crate) use setup::{Setup, SetupReply, read_setup, setup_length, setup_request};
@@ -19,6 +19,11 @@ pub(crate) const ATOM: u32 = 4;
 pub(crate) const WM_CLASS: u32 = 67;
 pub(crate) const WM_NAME: u32 = 39;
 pub(crate) const NO_SYMBOL: u32 = 0;
+
+/// The bits of a modifier mask.
+pub(crate) mod modifier {
+    pub(crate) const LOCK: u8 = 0x02;
+}
 
 pub(crate) mod event_mask {
     pub(crate) const PROPERTY_CHANGE: u32 = 0x0040_0000;

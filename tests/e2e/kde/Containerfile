@@ -1,0 +1,16 @@
+# Tumbleweed, so a letme built on a rolling-release host finds a glibc as new as its own.
+FROM registry.opensuse.org/opensuse/tumbleweed:latest
+
+RUN zypper --non-interactive install --no-recommends \
+        kwin6 xdg-desktop-portal xdg-desktop-portal-kde6 \
+        dbus-1-daemon glib2-tools wl-clipboard Mesa-dri \
+        python3 python3-gobject typelib-1_0-Gtk-4_0 dejavu-fonts fontconfig \
+        bash gawk diffutils findutils procps glibc-locale-base \
+    && zypper clean --all \
+    && fc-cache --force
+
+ENV LANG=C.UTF-8 GSK_RENDERER=cairo GDK_DISABLE=gl,vulkan GTK_A11Y=none
+
+# kwin_wayland carries the CAP_SYS_NICE file capability, and a rootless container cannot run a file
+# that asks for one. A copy carries none.
+RUN cp /usr/bin/kwin_wayland /usr/bin/kwin_wayland.copy && mv /usr/bin/kwin_wayland.copy /usr/bin/kwin_wayland

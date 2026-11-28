@@ -15,7 +15,6 @@ pub(crate) struct Setup {
 
 impl Setup {
     /// The id of this client's `index`-th resource, or `None` once the id range is used up.
-    /// Ids are the base with the index shifted into the mask's bits.
     pub(crate) fn resource_id(&self, index: u32) -> Option<u32> {
         let shift = self.resource_id_mask.trailing_zeros();
         let largest = self.resource_id_mask.checked_shr(shift)?;

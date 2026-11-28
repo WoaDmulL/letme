@@ -110,8 +110,10 @@ while wayland.recv(65536):
 PY
 }
 
+# letme leaves a process that keeps the clipboard, in a process group of its own.
 reset_desktop() {
     pkill -x wl-copy || true
+    pkill -x letme || true
     swaymsg -q seat - cursor set 0 0
 }
 
@@ -160,15 +162,13 @@ test_focus_by_pid_is_unsupported() {
     local status=0 message
     message=$(letme focus --pid "$(cat /tmp/first.pid)" 2>&1) || status=$?
     expect_eq "the exit code" "$status" 1
-    expect_eq "the message" "$message" "letme: this desktop offers no way to control the window focus"
+    expect_eq "the message" "$message" "letme: this desktop does not tell which process owns a window; focus the window by its title or class"
 }
 
 # An X11 app under XWayland reads a key with the keymap it has when it gets to the key, as on X11,
 # and XWayland drops a keymap without the US keys for its own default one.
 test_type_reaches_a_window_under_xwayland_across_keymaps() {
-    if [ "$(head -c 2 /usr/local/bin/letme)" = '#!' ]; then
-        pending "the reference types with wtype, whose keymap has no US keys"
-    fi
+    if reference_runs; then pending "the reference types with wtype, whose keymap has no US keys"; fi
     DISPLAY=$XWAYLAND_DISPLAY GDK_BACKEND=x11 open_window first First
     activate first
     local text

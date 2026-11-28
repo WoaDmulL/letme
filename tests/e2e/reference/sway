@@ -29,6 +29,7 @@ wtype_combo() {
     fi
     case $key in
         enter) key=(-k Return) ;; tab) key=(-k Tab) ;; escape) key=(-k Escape) ;;
+        insert) key=(-k Insert) ;;
         *) key=("$key") ;;
     esac
     wtype "${modifiers[@]}" "${key[@]}" "${releases[@]}"
@@ -44,6 +45,38 @@ wheel() {
     done
 }
 
+paste() {
+    local keys=$1 text=$2
+    printf '%s' "$text" | wl-copy
+    sleep 0.1
+    wtype_combo "$keys"
+}
+
+copy() {
+    local options=(--type text/plain\;charset=utf-8)
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --mime) options[1]=$2; shift ;;
+            --foreground) options+=(--foreground) ;;
+        esac
+        shift
+    done
+    wl-copy "${options[@]}"
+}
+
+# Types short text of one line, else pastes it and puts the clipboard's text back, or empties it.
+insert() {
+    local text=$1 saved had=true
+    if [ "${#text}" -le 64 ] && [[ $text != *[$'\n\t']* ]]; then
+        wtype -- "$text"
+        return
+    fi
+    saved=$(wl-paste --no-newline 2>/dev/null) || had=false
+    paste ctrl+v "$text"
+    sleep 0.3
+    if $had; then printf '%s' "$saved" | wl-copy; else wl-copy --clear; fi
+}
+
 case $1 in
     type) wtype -- "$2" ;;
     press | control) wtype_combo "$2" ;;
@@ -55,13 +88,13 @@ case $1 in
     scroll) wheel "$2" button6 button7; wheel "$3" button4 button5 ;;
     focus)
         case $2 in
-            --class) swaymsg -q "[app_id=\"^$3\$\"] focus" ;;
+            --class) swaymsg -q "[app_id=\"(?i)^$3\$\"] focus" ;;
             --title) swaymsg -q "[title=\"$3\"] focus" ;;
             --pid)
-                echo "letme: this desktop offers no way to control the window focus" >&2
+                echo "letme: this desktop does not tell which process owns a window; focus the window by its title or class" >&2
                 exit 1 ;;
         esac ;;
-    copy) wl-copy --type "${3:-text/plain;charset=utf-8}" ;;
+    copy) shift; copy "$@" ;;
     read)
         mime=${3:-text/plain;charset=utf-8}
         if ! wl-paste --list-types 2>/dev/null | grep -qxF "$mime"; then
@@ -69,5 +102,7 @@ case $1 in
             exit 1
         fi
         wl-paste --no-newline --type "$mime" ;;
-    paste) printf '%s' "$2" | wl-copy; sleep 0.1; wtype -M ctrl v -m ctrl ;;
+    paste)
+        if [ "$2" = --keys ]; then paste "$3" "$4"; else paste ctrl+v "$2"; fi ;;
+    insert) insert "$2" ;;
 esac

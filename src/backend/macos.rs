@@ -11,6 +11,7 @@ mod pointer;
 
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use super::{Backends, Direction};
 use crate::{Error, Permission, ProtocolError, Result};
@@ -18,11 +19,12 @@ use crate::{Error, Permission, ProtocolError, Result};
 /// The capabilities share one permission, so a session asks macOS once.
 type Shared = Arc<Mutex<Trust>>;
 
-pub(crate) fn connect() -> Backends {
+/// `focus_wait` is how long an app may take to come to the front.
+pub(crate) fn connect(focus_wait: Duration) -> Backends {
     let permission = Arc::new(Mutex::new(Trust::default()));
     let keyboard = keyboard::MacosKeyboard::new(Arc::clone(&permission));
     let pointer = pointer::MacosPointer::new(Arc::clone(&permission));
-    let focus = focus::MacosFocus::new(permission);
+    let focus = focus::MacosFocus::new(permission, focus_wait);
     Backends {
         keyboard: Some(Box::new(keyboard)),
         pointer: Some(Box::new(pointer)),
@@ -31,8 +33,8 @@ pub(crate) fn connect() -> Backends {
     }
 }
 
-/// Whether macOS gave the Accessibility permission. The first check asks macOS to show the dialog
-/// that leads the user to the setting.
+/// The Accessibility permission check. The first check asks macOS to show the dialog that leads
+/// the user to the setting; later checks only read the permission.
 #[derive(Default)]
 struct Trust {
     asked: bool,

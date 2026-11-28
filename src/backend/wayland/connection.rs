@@ -1,10 +1,11 @@
 use std::collections::VecDeque;
-use std::io::{self, Write};
+use std::io;
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use crate::backend::{stream, timing};
 use crate::proto::wayland::display;
 use crate::proto::wayland::registry::{self, Global};
 use crate::proto::wire::{self, HEADER};
@@ -20,6 +21,8 @@ pub(crate) struct Connection {
     free_ids: Vec<u32>,
     registry: Option<u32>,
     globals: Vec<Global>,
+    /// How long a roundtrip waits for its answer: [`timing::DISPLAY_REPLY`], shorter in tests.
+    reply_wait: Duration,
 }
 
 #[derive(Debug)]
@@ -30,7 +33,6 @@ pub(crate) struct Event {
 }
 
 impl Connection {
-    /// Connects and reads the globals the compositor offers.
     pub(crate) fn open(socket: &Path) -> Result<Self> {
         let stream = UnixStream::connect(socket).map_err(Error::Connect)?;
         let mut connection = Self::from_stream(stream);
@@ -47,6 +49,7 @@ impl Connection {
             free_ids: Vec::new(),
             registry: None,
             globals: Vec::new(),
+            reply_wait: timing::DISPLAY_REPLY,
         }
     }
 
@@ -111,13 +114,18 @@ impl Connection {
     }
 
     /// Returns once the compositor has handled every request sent so far, with the events that
-    /// came before its answer.
+    /// came before its answer. A compositor that does not answer in time is
+    /// [`Error::Disconnected`], so the next call connects again.
     pub(crate) fn roundtrip(&mut self) -> Result<Vec<Event>> {
         let callback = self.new_id();
         self.send(display::sync(callback))?;
+        let deadline = timing::deadline(self.reply_wait);
         let mut events = Vec::new();
         loop {
-            let event = self.next_event(None)?.ok_or_else(unreadable)?;
+            let event = self.next_event(Some(deadline))?.ok_or_else(|| {
+                let message = "the compositor did not answer in time";
+                Error::Disconnected(io::Error::new(io::ErrorKind::TimedOut, message))
+            })?;
             if event.object == callback {
                 return Ok(events);
             }
@@ -163,42 +171,19 @@ impl Connection {
         })?;
         let sent =
             letme_sys::send_with_fds(&self.stream, &request, fds).map_err(Error::Disconnected)?;
-        if let Some(rest) = request.get(sent..) {
-            (&self.stream)
-                .write_all(rest)
-                .map_err(Error::Disconnected)?;
-        }
-        Ok(())
+        let rest = request.get(sent..).unwrap_or_default();
+        letme_sys::send_all(&self.stream, rest).map_err(Error::Disconnected)
     }
 
-    /// Reads until the buffer holds `length` bytes. `false` when `deadline` passes first; the
-    /// bytes read so far stay for the next call, so a timeout never splits a message.
+    /// The descriptors that come with the bytes wait in order for [`Connection::take_fd`].
     fn fill(&mut self, length: usize, deadline: Option<Instant>) -> Result<bool> {
-        let mut chunk = [0; 4096];
-        while self.buffer.len() < length {
-            let timeout = match deadline {
-                Some(deadline) => match deadline.checked_duration_since(Instant::now()) {
-                    Some(left) if !left.is_zero() => Some(left),
-                    _ => return Ok(false),
-                },
-                None => None,
-            };
-            self.stream
-                .set_read_timeout(timeout)
-                .map_err(Error::Disconnected)?;
-            let mut fds = Vec::new();
-            match letme_sys::recv_with_fds(&self.stream, &mut chunk, &mut fds) {
-                Ok(0) => return Err(Error::Disconnected(io::ErrorKind::UnexpectedEof.into())),
-                Ok(count) => {
-                    self.buffer
-                        .extend_from_slice(chunk.get(..count).unwrap_or(&[]));
-                    self.fds.extend(fds);
-                }
-                Err(error) if is_timeout(&error) => {}
-                Err(error) => return Err(Error::Disconnected(error)),
-            }
-        }
-        Ok(true)
+        let socket = &self.stream;
+        let mut fds = Vec::new();
+        let filled = stream::fill(socket, &mut self.buffer, length, deadline, |chunk| {
+            letme_sys::recv_with_fds(socket, chunk, &mut fds)
+        });
+        self.fds.extend(fds);
+        filled
     }
 
     fn display_event(&mut self, bytes: &[u8]) -> Result<()> {
@@ -241,17 +226,9 @@ pub(super) fn unreadable() -> Error {
     ))
 }
 
-/// A read timeout set on the socket ran out.
-fn is_timeout(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-    )
-}
-
 #[cfg(test)]
 mod tests {
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::os::fd::AsFd;
     use std::thread;
 
@@ -281,6 +258,15 @@ mod tests {
         answer.join().unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].object, 7);
+    }
+
+    #[test]
+    fn a_compositor_that_never_answers_a_roundtrip_ends_the_connection() {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let mut connection = Connection::from_stream(client);
+        connection.reply_wait = timing::SILENT_SERVER_REPLY;
+        let result = connection.roundtrip();
+        assert!(matches!(result, Err(Error::Disconnected(_))), "{result:?}");
     }
 
     #[test]

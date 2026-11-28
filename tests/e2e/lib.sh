@@ -9,10 +9,16 @@ fail() {
     exit 1
 }
 
-# For a promise a later stage keeps. Counted, not failed.
+# Ends a test that this desktop or this letme cannot pass. The runner counts it as pending, not
+# failed.
 pending() {
     printf '%s\n' "$*" >&2
     exit 77
+}
+
+# The reference is a script, and letme a binary. For a test of what the reference's tools lack.
+reference_runs() {
+    [ "$(head -c 2 /usr/local/bin/letme)" = '#!' ]
 }
 
 # Retries a check for up to 3 seconds: the desktop delivers events a little after letme returns.
@@ -33,6 +39,10 @@ within() {
 # Waits for the events still on their way after a check matched.
 settle() {
     sleep 0.3
+}
+
+not_running() {
+    ! kill -0 "$1" 2>/dev/null
 }
 
 expect_eq() {

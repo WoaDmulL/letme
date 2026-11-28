@@ -38,6 +38,25 @@ pub(crate) fn read_atom(reply: &[u8]) -> Option<u32> {
     reader.u32()
 }
 
+pub(crate) fn get_atom_name(atom: u32) -> Option<Vec<u8>> {
+    request(
+        17,
+        0,
+        &body(|w| {
+            w.u32(atom);
+        }),
+    )
+}
+
+pub(crate) fn read_atom_name(reply: &[u8]) -> Option<String> {
+    let mut reader = Reader::new(reply);
+    reader.skip(8)?;
+    let length = usize::from(reader.u16()?);
+    reader.skip(22)?;
+    let name = reader.bytes(length)?;
+    String::from_utf8(name.to_vec()).ok()
+}
+
 pub(crate) struct GetProperty {
     pub(crate) window: u32,
     pub(crate) property: u32,
@@ -120,6 +139,35 @@ pub(crate) fn change_property(change: &ChangeProperty<'_>) -> Option<Vec<u8>> {
                 .zeros(3)
                 .u32(items)
                 .bytes(change.value);
+        }),
+    )
+}
+
+pub(crate) fn query_tree(window: u32) -> Option<Vec<u8>> {
+    request(
+        15,
+        0,
+        &body(|w| {
+            w.u32(window);
+        }),
+    )
+}
+
+/// The window's parent, [`super::NONE`] for a root window.
+pub(crate) fn read_parent(reply: &[u8]) -> Option<u32> {
+    let mut reader = Reader::new(reply);
+    reader.skip(12)?;
+    reader.u32()
+}
+
+/// Sets which events this client gets for `window`, which can be another client's.
+pub(crate) fn select_events(window: u32, event_mask: u32) -> Option<Vec<u8>> {
+    const EVENT_MASK: u32 = 0x800;
+    request(
+        2,
+        0,
+        &body(|w| {
+            w.u32(window).u32(EVENT_MASK).u32(event_mask);
         }),
     )
 }
@@ -302,7 +350,7 @@ pub(crate) fn read_xkb_supported(reply: &[u8]) -> Option<bool> {
     Some(reader.u8()? == 1)
 }
 
-/// The state of the core keyboard, whose effective group [`read_xkb_group`] reads.
+/// The state of the core keyboard, which [`read_xkb_state`] reads.
 pub(crate) fn xkb_get_state(opcode: u8) -> Option<Vec<u8>> {
     const GET_STATE: u8 = 4;
     const USE_CORE_KEYBOARD: u16 = 0x0100;
@@ -315,11 +363,40 @@ pub(crate) fn xkb_get_state(opcode: u8) -> Option<Vec<u8>> {
     )
 }
 
-/// The active layout group, from 0: which pair of keymap columns holds the keysyms now.
-pub(crate) fn read_xkb_group(reply: &[u8]) -> Option<u8> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct XkbState {
+    /// The modifiers of keys held down, as a mask of [`super::modifier`] bits.
+    pub(crate) held: u8,
+    /// The modifiers locked on, such as Caps Lock's.
+    pub(crate) locked: u8,
+    /// The active layout group, from 0: which pair of keymap columns holds the keysyms now.
+    pub(crate) group: u8,
+}
+
+pub(crate) fn read_xkb_state(reply: &[u8]) -> Option<XkbState> {
     let mut reader = Reader::new(reply);
-    reader.skip(12)?;
-    reader.u8()
+    reader.skip(9)?;
+    let held = reader.u8()?;
+    reader.skip(1)?;
+    let locked = reader.u8()?;
+    Some(XkbState {
+        held,
+        locked,
+        group: reader.u8()?,
+    })
+}
+
+/// Locks the modifiers in `affect` that `locks` has, and unlocks the rest of `affect`.
+pub(crate) fn xkb_lock_modifiers(opcode: u8, affect: u8, locks: u8) -> Option<Vec<u8>> {
+    const LATCH_LOCK_STATE: u8 = 5;
+    const USE_CORE_KEYBOARD: u16 = 0x0100;
+    request(
+        opcode,
+        LATCH_LOCK_STATE,
+        &body(|w| {
+            w.u16(USE_CORE_KEYBOARD).u8(affect).u8(locks).zeros(8);
+        }),
+    )
 }
 
 pub(crate) fn get_keyboard_mapping(first: u8, count: u8) -> Option<Vec<u8>> {
@@ -428,6 +505,24 @@ mod tests {
     }
 
     #[test]
+    fn a_tree_reply_gives_the_parent() {
+        let mut reply = vec![1, 0, 1, 0, 0, 0, 0, 0];
+        reply.extend_from_slice(&0x100u32.to_le_bytes());
+        reply.extend_from_slice(&0x0040_0002u32.to_le_bytes());
+        reply.resize(32, 0);
+        assert_eq!(read_parent(&reply), Some(0x0040_0002));
+    }
+
+    #[test]
+    fn an_atom_name_reply_gives_the_name() {
+        let mut reply = vec![1, 0, 3, 0, 2, 0, 0, 0, 7, 0];
+        reply.resize(32, 0);
+        reply.extend_from_slice(b"TARGETS\0");
+        assert_eq!(read_atom_name(&reply).as_deref(), Some("TARGETS"));
+        assert_eq!(read_atom_name(&reply[..36]), None);
+    }
+
+    #[test]
     fn a_keymap_change_gives_one_keycode_its_levels() {
         let bytes = change_keyboard_mapping(200, &[0x0101_f389, 0x0101_f389]).unwrap();
         assert_eq!(&bytes[..8], [100, 1, 4, 0, 200, 2, 0, 0]);
@@ -442,12 +537,25 @@ mod tests {
     }
 
     #[test]
-    fn the_xkb_state_gives_the_active_group() {
+    fn the_xkb_state_gives_the_held_and_locked_modifiers_and_the_group() {
         let mut reply = vec![0; 32];
         reply[0] = 1;
+        reply[9] = 0x40;
+        reply[11] = 0x02;
         reply[12] = 1;
-        assert_eq!(read_xkb_group(&reply), Some(1));
+        let expected = XkbState {
+            held: 0x40,
+            locked: 0x02,
+            group: 1,
+        };
+        assert_eq!(read_xkb_state(&reply), Some(expected));
         assert_eq!(&xkb_get_state(135).unwrap(), &[135, 4, 2, 0, 0, 1, 0, 0]);
+    }
+
+    #[test]
+    fn a_lock_change_is_16_bytes_for_the_core_keyboard() {
+        let bytes = xkb_lock_modifiers(135, 0x02, 0).unwrap();
+        assert_eq!(bytes, [135, 5, 4, 0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     }
 
     #[test]

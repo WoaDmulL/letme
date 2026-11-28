@@ -32,27 +32,60 @@ pub enum PasteboardType<'a> {
     Png,
     /// The uniform type identifier macOS gives this MIME type.
     Mime(&'a str),
+    /// A uniform type identifier, as [`pasteboard_types`] lists them.
+    Identifier(&'a str),
 }
 
 /// Replaces what the general pasteboard holds with `data` as `kind`.
 pub fn write_pasteboard(kind: PasteboardType<'_>, data: &[u8]) -> io::Result<()> {
+    write_pasteboard_types(&[(kind, data)])
+}
+
+/// Replaces what the general pasteboard holds with each piece of data as its type. No pieces
+/// empty it. Every piece is built before the pasteboard is cleared, so one that cannot be built
+/// leaves the pasteboard as it was.
+pub fn write_pasteboard_types(pieces: &[(PasteboardType<'_>, &[u8])]) -> io::Result<()> {
     objc::with_pool(|| {
         let pasteboard = general_pasteboard()?;
-        let kind = TypeName::new(kind)?;
-        let data = objc::data(data)?;
+        let mut built = Vec::with_capacity(pieces.len());
+        for &(kind, data) in pieces {
+            built.push((TypeName::new(kind)?, objc::data(data)?));
+        }
         // SAFETY: `- (NSInteger)clearContents` on a live pasteboard; the change count is not
         // needed.
         unsafe { objc::integer(pasteboard, c"clearContents") };
-        // SAFETY: `- (BOOL)setData:(NSData *)data forType:(NSPasteboardType)type`, with a live
-        // `NSData` and a live `NSString`.
-        let stored = unsafe {
-            objc::bool_with_objects(pasteboard, c"setData:forType:", data, kind.as_object())
-        };
-        if stored {
-            Ok(())
-        } else {
-            Err(io::Error::other("the pasteboard refused the data"))
+        for (kind, data) in built {
+            // SAFETY: `- (BOOL)setData:(NSData *)data forType:(NSPasteboardType)type`, with a
+            // live `NSData` and a live `NSString`.
+            let stored = unsafe {
+                objc::bool_with_objects(pasteboard, c"setData:forType:", data, kind.as_object())
+            };
+            if !stored {
+                return Err(io::Error::other("the pasteboard refused the data"));
+            }
         }
+        Ok(())
+    })
+}
+
+/// The uniform type identifier of each type the general pasteboard holds.
+pub fn pasteboard_types() -> io::Result<Vec<String>> {
+    objc::with_pool(|| {
+        let pasteboard = general_pasteboard()?;
+        // SAFETY: `- (NSArray<NSPasteboardType> *)types` on a live pasteboard.
+        let types = unsafe { objc::object(pasteboard, c"types") };
+        if types.is_null() {
+            return Ok(Vec::new());
+        }
+        // SAFETY: `types` is an autoreleased `NSArray`, which is a `CFArray`, and the pool keeps
+        // it alive.
+        let names = unsafe { cf::array_values(types) };
+        let mut identifiers = Vec::new();
+        for name in names {
+            // SAFETY: each value lives as long as the array.
+            identifiers.extend(unsafe { cf::string_value(name) });
+        }
+        Ok(identifiers)
     })
 }
 
@@ -93,6 +126,7 @@ impl TypeName {
             PasteboardType::Text => Ok(Self::Constant(NSPasteboardTypeString)),
             PasteboardType::Png => Ok(Self::Constant(NSPasteboardTypePNG)),
             PasteboardType::Mime(mime) => for_mime(mime).map(Self::Made),
+            PasteboardType::Identifier(identifier) => cf::string(identifier).map(Self::Made),
         }
     }
 
@@ -138,6 +172,20 @@ mod tests {
             read_pasteboard(PasteboardType::Png).unwrap().as_deref(),
             Some(&bytes[..])
         );
+    }
+
+    #[test]
+    #[ignore = "needs a desktop: replaces the clipboard"]
+    fn every_type_written_at_once_is_listed_and_reads_back() {
+        let pieces = [
+            (PasteboardType::Text, &b"text"[..]),
+            (PasteboardType::Identifier("public.png"), &[0x89, b'P'][..]),
+        ];
+        write_pasteboard_types(&pieces).unwrap();
+        let types = pasteboard_types().unwrap();
+        assert!(types.iter().any(|name| name == "public.png"), "{types:?}");
+        let png = read_pasteboard(PasteboardType::Identifier("public.png")).unwrap();
+        assert_eq!(png.as_deref(), Some(&[0x89, b'P'][..]));
     }
 
     #[test]

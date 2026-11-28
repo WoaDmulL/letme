@@ -75,10 +75,12 @@ key_state() {
 }
 
 # The window fills the screen and has no decorations, so a position in it is a position on the
-# screen.
-pointer_position() {
-    awk '$1 == "pointer" {x = $2; y = $3} END {print "x:" x " y:" y}' "/tmp/$1.log"
-}
+# screen. A desktop file that defines `pointer_position` keeps its own.
+if ! declare -F pointer_position >/dev/null; then
+    pointer_position() {
+        awk '$1 == "pointer" {x = $2; y = $3} END {print "x:" x " y:" y}' "/tmp/$1.log"
+    }
+fi
 
 # sway lists a window before it places it, and pointer events miss it until then. reset_desktop
 # puts the pointer at 0,0, inside the window, so a placed window logs the pointer entering.
@@ -91,6 +93,7 @@ buttons() {
 }
 
 test_type_writes_any_character() {
+    needs_any_character
     open_window first First
     activate first
     letme type 'héllo wörld ñ € 🎉'
@@ -105,6 +108,7 @@ long_text() {
 }
 
 test_type_writes_more_characters_than_the_spare_keys_hold() {
+    needs_any_character
     open_window first First
     activate first
     local text
@@ -153,6 +157,7 @@ test_press_a_shifted_character() {
 }
 
 test_press_a_key_the_layout_lacks() {
+    needs_a_shortcut_on_any_character
     open_window first First
     activate first
     letme press 'ctrl+é'
@@ -196,7 +201,27 @@ test_scroll_turns_the_wheel_by_steps() {
     expect_output "the wheel steps (x y)" "-1 2" wheel_steps first
 }
 
+# A desktop file sets KEYMAP=compositor where letme types only the characters of the compositor's
+# keymap (libei). It sets KEYMAP=keysyms where the compositor types the other characters from
+# their keysyms (ei_text) but drops the modifiers held for them.
+needs_any_character() {
+    [ "${KEYMAP:-}" != compositor ] || pending "letme types only the layout's characters on $desktop"
+}
+
+needs_a_shortcut_on_any_character() {
+    case ${KEYMAP:-} in
+        compositor) pending "letme presses only the layout's keys on $desktop" ;;
+        keysyms) pending "$desktop drops the modifiers of a keysym its layout lacks, so letme refuses" ;;
+    esac
+}
+
+# A desktop file sets FOCUS=unsupported where letme cannot focus a window.
+needs_focus() {
+    [ "${FOCUS:-}" != unsupported ] || pending "letme cannot focus a window on $desktop"
+}
+
 test_focus_by_class() {
+    needs_focus
     open_window first First
     open_window second Second
     activate second
@@ -204,7 +229,17 @@ test_focus_by_class() {
     expect_output "the active window" first active_window
 }
 
+test_focus_by_class_ignores_case() {
+    needs_focus
+    open_window first First
+    open_window second Second
+    activate second
+    letme focus --class FIRST
+    expect_output "the active window" first active_window
+}
+
 test_focus_by_title() {
+    needs_focus
     open_window first 'Alpha window'
     open_window second 'Beta window'
     activate second
@@ -242,6 +277,61 @@ test_paste_returns_once_the_window_has_read() {
     took=$((($(date +%s%N) - start) / 1000000))
     expect_text first 'pasted once'
     [ "$took" -lt 1000 ] || fail "paste took $took ms: it waited out its limit, not for the window"
+}
+
+# GTK pastes on Shift+Insert too.
+test_paste_presses_the_keys_it_is_given() {
+    open_window first First
+    activate first
+    letme paste --keys shift+insert 'pasted with shift+insert'
+    expect_text first 'pasted with shift+insert'
+    expect_eq "the key pressed" "$(first_key_pressed first)" Insert
+}
+
+test_paste_leaves_the_text_on_the_clipboard_after_letme_exits() {
+    open_window first First
+    activate first
+    letme paste 'still on the clipboard'
+    expect_text first 'still on the clipboard'
+    expect_eq "the clipboard" "$(clipboard_get)" 'still on the clipboard'
+}
+
+test_insert_types_short_text() {
+    open_window first First
+    activate first
+    letme insert 'inserted text'
+    expect_text first 'inserted text'
+    expect_eq "the first key" "$(first_key_pressed first)" i
+}
+
+test_insert_pastes_lines_and_puts_the_clipboard_back() {
+    open_window first First
+    activate first
+    printf 'kept' | clipboard_set
+    letme insert $'two\nlines'
+    expect_text first $'two\nlines'
+    expect_eq "the first key" "$(first_key_pressed first)" v
+    expect_output "the clipboard" kept clipboard_get
+}
+
+no_keeper() {
+    ! pgrep -x letme >/dev/null
+}
+
+# letme lets go of the clipboard, and nothing is left to keep. On GNOME, mutter's clipboard manager
+# keeps a copy of the text letme pastes, and puts it back when letme lets go of the clipboard.
+test_insert_leaves_an_empty_clipboard_empty() {
+    if reference_runs && [ "$desktop" = x11 ]; then
+        pending "the reference restores with xclip, which cannot leave the clipboard without an owner"
+    fi
+    open_window first First
+    activate first
+    letme insert $'two\nlines'
+    expect_text first $'two\nlines'
+    within 3 no_keeper || fail "letme still keeps the clipboard"
+    local status=0
+    clipboard_get >/dev/null 2>&1 || status=$?
+    expect_eq "the exit code of a read" "$status" 1
 }
 
 status=0

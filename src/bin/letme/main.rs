@@ -2,6 +2,7 @@
 
 mod args;
 mod error;
+mod keeper;
 mod output;
 mod run;
 
@@ -27,14 +28,19 @@ fn report(error: &CliError) -> ExitCode {
             output::stderr(&format!("letme: {}\n", describe(error)));
             ExitCode::from(2)
         }
-        CliError::Letme(_) | CliError::Empty(_) | CliError::Input(_) | CliError::Output(_) => {
+        CliError::Letme(_)
+        | CliError::Empty(_)
+        | CliError::Input(_)
+        | CliError::Output(_)
+        | CliError::Keeper(_)
+        | CliError::KeeperEnded => {
             output::stderr(&format!("letme: {}\n", describe(error)));
             ExitCode::FAILURE
         }
+        CliError::Reported(code) => ExitCode::from(*code),
     }
 }
 
-/// The error, then each of its causes, separated by `: `.
 fn describe(error: &dyn Error) -> String {
     let mut text = error.to_string();
     let mut cause = error.source();

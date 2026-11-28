@@ -1,4 +1,10 @@
-//! XKB keymaps in the text form compositors read.
+//! XKB keymaps in the text form compositors read: [`Keymap`] writes one for `letme`'s own
+//! keys, [`CompiledKeymap`] reads the one a compositor compiled.
+
+mod compiled;
+mod parse;
+
+pub(crate) use compiled::{CompiledKeymap, Stroke, modifier_keysyms};
 
 use crate::proto::keysym::{
     ALT, BACKSPACE, CONTROL, DELETE, DOWN, END, ENTER, ESCAPE, F1, HOME, INSERT, LEFT, PAGE_DOWN,
@@ -79,6 +85,11 @@ impl Keymap {
             keys: on_kept(&self.keys),
             shifted: on_kept(&self.shifted),
         }
+    }
+
+    /// The evdev code of every key.
+    pub(crate) fn codes(&self) -> impl Iterator<Item = u32> + '_ {
+        self.keys.iter().map(|&(code, _)| code)
     }
 
     /// The evdev code of the key that produces `keysym`, and whether it takes Shift.

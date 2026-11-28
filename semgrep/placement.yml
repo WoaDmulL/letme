@@ -35,11 +35,14 @@ rules:
     message: >-
       Environment variables decide which backend runs, and that decision is made once in
       `src/backend/select.rs`. Reading them anywhere else lets two parts of the crate disagree
-      about the session. Pass what the backend needs from `src/backend/select.rs`.
-    pattern-regex: \benv::(?:var|var_os|vars|vars_os)\s*\(|\b(?:option_)?env!\s*\(|\buse\s+std::env::(?:\{[^}]*\b)?vars?(?:_os)?\b
+      about the session. Pass what the backend needs from `src/backend/select.rs`. Cargo's own
+      `CARGO_*` variables at build time decide nothing about the session.
+    pattern-regex: \benv::(?:var|var_os|vars|vars_os)\s*\(|\b(?:option_)?env!\s*\((?!\s*"CARGO_)|\buse\s+std::env::(?:\{[^}]*\b)?vars?(?:_os)?\b
     paths:
       exclude:
         - "backend/select.rs"
+        # The CLI's own LETME_BACKEND=none; the library never reads it.
+        - "bin/letme/run.rs"
 
   - id: cross-backend-import
     languages: [rust]
@@ -48,7 +51,7 @@ rules:
       A backend reaching into another backend couples two platforms, so a change for one breaks the
       other. Only `src/backend.rs` and `src/backend/select.rs` name backends. Move what two
       backends share into `src/proto` (pure codecs) or `letme-sys` (FFI).
-    pattern-regex: \b(?:crate::backend|super)(?:::super)*::(?:\{[^}]*?\b)?(?:x11|wayland|portal|uinput|windows|macos)\b
+    pattern-regex: \b(?:crate::backend|super)(?:::super)*::(?:\{[^}]*?\b)?(?:x11|wayland|portal|ei|uinput|windows|macos)\b
     paths:
       exclude:
         - "backend.rs"

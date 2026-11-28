@@ -60,6 +60,12 @@ fn everything() -> usize {
 const HOME: Option<&str> = option_env!("HOME");
 
 // ruleid: env-read-outside-selector
+const BACKEND: &str = env!("LETME_BUILD_BACKEND");
+
+// ok: env-read-outside-selector
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+// ruleid: env-read-outside-selector
 use std::env::var;
 
 // ruleid: env-read-outside-selector
@@ -82,8 +88,26 @@ use super::wayland::Registry;
 // ruleid: cross-backend-import
 use crate::backend::{timing, x11};
 
+// ruleid: cross-backend-import
+use super::super::ei::connect;
+
+// ok: cross-backend-import
+use super::super::either::Either;
+
+// ruleid: cross-backend-import
+use crate::backend::ei::connect;
+
+// ruleid: cross-backend-import
+use crate::backend::{ei, timing};
+
 // ok: cross-backend-import
 use crate::proto::wire::Message;
+
+// ok: cross-backend-import
+use crate::proto::ei::Interface;
+
+// ok: cross-backend-import
+use super::eis::Server;
 
 // ok: cross-backend-import
 use super::conn::Connection;

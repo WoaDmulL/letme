@@ -3,7 +3,11 @@
 #![warn(clippy::arithmetic_side_effects)]
 
 mod bytes;
+pub(crate) mod dbus;
+pub(crate) mod ei;
+pub(crate) mod evdev;
 pub(crate) mod keysym;
+pub(crate) mod mime;
 pub(crate) mod wayland;
 pub(crate) mod wire;
 pub(crate) mod x11;

@@ -6,7 +6,6 @@ use crate::{Button, Error, Result};
 const ABSOLUTE: u8 = 0;
 const RELATIVE: u8 = 1;
 
-/// Buttons 4 to 7 are the wheel: up, down, left and right.
 const WHEEL_UP: u8 = 4;
 const WHEEL_DOWN: u8 = 5;
 const WHEEL_LEFT: u8 = 6;

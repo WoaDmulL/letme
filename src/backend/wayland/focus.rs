@@ -1,36 +1,54 @@
+use std::time::Duration;
+
 use super::connection::{Event, unreadable};
 use super::{Connection, Shared, lock};
-use crate::api::WindowMatch;
+use crate::api::{WindowMatch, same_class};
 use crate::backend::{Focus, timing};
 use crate::proto::wayland::interface;
 use crate::proto::wayland::toplevel::{self, ManagerEvent};
-use crate::{Capability, Error, Result, Window};
+use crate::{Capability, Error, Operation, Result, Window};
 
 /// Focus through `zwlr_foreign_toplevel_manager_v1`. Each call binds the manager, reads every
 /// window, and stops it again, so the windows are never out of date.
 pub(crate) struct WaylandFocus {
     connection: Shared,
+    activation: Activation,
+}
+
+/// The seat that asks for the window, and how long the compositor may take.
+#[derive(Clone, Copy)]
+struct Activation {
     seat: u32,
+    wait: Duration,
 }
 
 impl WaylandFocus {
-    pub(crate) fn new(connection: Shared, seat: u32) -> Self {
-        Self { connection, seat }
+    pub(crate) fn new(connection: Shared, seat: u32, wait: Duration) -> Self {
+        Self {
+            connection,
+            activation: Activation { seat, wait },
+        }
     }
 }
 
 impl Focus for WaylandFocus {
     fn focus(&mut self, window: Window) -> Result<()> {
         if matches!(window.0, WindowMatch::Pid(_)) {
-            return Err(Error::Unsupported(Capability::Focus));
+            return Err(Error::UnsupportedOperation(Operation::FocusByPid));
         }
         let mut connection = lock(&self.connection);
         let manager = connection
             .bind(interface::TOPLEVEL_MANAGER)?
             .ok_or(Error::Unsupported(Capability::Focus))?;
         let mut toplevels = Toplevels::default();
-        let activated =
-            activate_match(&mut connection, &mut toplevels, manager, &window, self.seat);
+        let activation = self.activation;
+        let activated = activate_match(
+            &mut connection,
+            &mut toplevels,
+            manager,
+            &window,
+            activation,
+        );
         let released = release(&mut connection, &toplevels, manager);
         activated.and(released)
     }
@@ -55,7 +73,7 @@ fn activate_match(
     toplevels: &mut Toplevels,
     manager: u32,
     window: &Window,
-    seat: u32,
+    activation: Activation,
 ) -> Result<()> {
     for event in connection.roundtrip()? {
         toplevels.read(manager, &event)?;
@@ -63,7 +81,7 @@ fn activate_match(
     let Some(handle) = toplevels.first(&window.0) else {
         return Err(Error::NoWindow(window.clone()));
     };
-    if activate(connection, toplevels, manager, handle, seat)? {
+    if activate(connection, toplevels, manager, handle, activation)? {
         Ok(())
     } else {
         Err(Error::NotActivated(window.clone()))
@@ -77,10 +95,10 @@ fn activate(
     toplevels: &mut Toplevels,
     manager: u32,
     handle: u32,
-    seat: u32,
+    activation: Activation,
 ) -> Result<bool> {
-    connection.send(toplevel::activate(handle, seat))?;
-    let deadline = timing::deadline(timing::FOCUS_WAIT);
+    connection.send(toplevel::activate(handle, activation.seat))?;
+    let deadline = timing::deadline(activation.wait);
     loop {
         match toplevels.window(handle) {
             Some(window) if window.activated => return Ok(true),
@@ -147,7 +165,7 @@ impl Toplevels {
             !window.closed
                 && match wanted {
                     WindowMatch::Title(text) => window.title.contains(text.as_str()),
-                    WindowMatch::Class(class) => window.app_id == *class,
+                    WindowMatch::Class(class) => same_class(class, &window.app_id),
                     WindowMatch::Pid(_) => false,
                 }
         });
@@ -222,7 +240,7 @@ mod tests {
         let (mut connection, log) = fake_server::serve_with(compositor(obeys));
         connection.read_registry().unwrap();
         (
-            WaylandFocus::new(Arc::new(Mutex::new(connection)), SEAT),
+            WaylandFocus::new(Arc::new(Mutex::new(connection)), SEAT, timing::FOCUS_WAIT),
             log,
         )
     }
@@ -246,6 +264,17 @@ mod tests {
     }
 
     #[test]
+    fn a_class_matches_the_app_id_in_any_case_and_a_title_only_in_its_own() {
+        let (mut focus, log) = focus(true);
+        focus.focus(Window::class("SECOND")).unwrap();
+        let requests = log.requests();
+        let activate = requests.iter().find(|request| request.opcode == 4).unwrap();
+        assert_eq!(activate.object, SECOND);
+        let result = focus.focus(Window::title("second window"));
+        assert!(matches!(result, Err(Error::NoWindow(_))), "{result:?}");
+    }
+
+    #[test]
     fn no_window_that_matches_is_reported() {
         let (mut focus, log) = focus(true);
         let result = focus.focus(Window::title("Third"));
@@ -261,10 +290,16 @@ mod tests {
     }
 
     #[test]
-    fn a_pid_is_unsupported() {
+    fn focus_by_pid_is_an_operation_wlroots_lacks_and_binds_nothing() {
         let (mut focus, log) = focus(true);
         let result = focus.focus(Window::pid(1));
-        assert!(matches!(result, Err(Error::Unsupported(_))), "{result:?}");
+        assert!(
+            matches!(
+                result,
+                Err(Error::UnsupportedOperation(Operation::FocusByPid))
+            ),
+            "{result:?}"
+        );
         let binds = log.requests();
         assert!(
             binds

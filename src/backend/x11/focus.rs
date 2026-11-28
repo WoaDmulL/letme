@@ -1,8 +1,8 @@
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::{Connection, Shared, lock};
-use crate::api::WindowMatch;
+use crate::api::{WindowMatch, same_class};
 use crate::backend::{Focus, timing};
 use crate::proto::x11::{self as proto, event_mask};
 use crate::{Error, Result, Window};
@@ -14,11 +14,13 @@ const FROM_A_PAGER: u32 = 2;
 /// EWMH: the window manager lists the windows and activates the one asked for.
 pub(crate) struct X11Focus {
     connection: Shared,
+    wait: Duration,
 }
 
 impl X11Focus {
-    pub(crate) fn new(connection: Shared) -> Self {
-        Self { connection }
+    /// `wait` is how long the window manager may take to activate the window.
+    pub(crate) fn new(connection: Shared, wait: Duration) -> Self {
+        Self { connection, wait }
     }
 }
 
@@ -43,7 +45,7 @@ impl Focus for X11Focus {
         let mask = event_mask::SUBSTRUCTURE_REDIRECT | event_mask::SUBSTRUCTURE_NOTIFY;
         let root = connection.root();
         connection.send(proto::send_event(root, mask, &message))?;
-        if wait_until_active(&mut connection, target)? {
+        if wait_until_active(&mut connection, target, self.wait)? {
             Ok(())
         } else {
             Err(Error::NotActivated(window))
@@ -72,12 +74,7 @@ fn matches(connection: &mut Connection, window: u32, wanted: &WindowMatch) -> Re
         }
         WindowMatch::Class(class) => {
             let value = connection.window_property(window, proto::WM_CLASS)?;
-            value.is_some_and(|value| {
-                value
-                    .value
-                    .split(|&byte| byte == 0)
-                    .any(|part| part == class.as_bytes())
-            })
+            value.is_some_and(|value| has_class(&value.value, class))
         }
         WindowMatch::Pid(pid) => {
             let atom = connection.atom("_NET_WM_PID")?;
@@ -85,6 +82,14 @@ fn matches(connection: &mut Connection, window: u32, wanted: &WindowMatch) -> Re
             value.is_some_and(|value| value.words().first() == Some(pid))
         }
     })
+}
+
+/// `WM_CLASS` holds the instance name and the class name, each ending in a NUL.
+pub(super) fn has_class(wm_class: &[u8], class: &str) -> bool {
+    wm_class
+        .split(|&byte| byte == 0)
+        .filter(|part| !part.is_empty())
+        .any(|part| same_class(class, &String::from_utf8_lossy(part)))
 }
 
 /// `None` when the window closed.
@@ -105,12 +110,12 @@ fn title(connection: &mut Connection, window: u32) -> Result<Option<String>> {
     Ok(Some(String::from_utf8_lossy(&value).into_owned()))
 }
 
-/// The window manager activates the window on its own time. Waiting for it here means a
-/// `type` right after `focus` reaches the new window. `false` when it never does.
-fn wait_until_active(connection: &mut Connection, target: u32) -> Result<bool> {
+/// Waiting for the window manager to activate the window means a `type` right after `focus`
+/// reaches the new window. `false` when it never activates it.
+fn wait_until_active(connection: &mut Connection, target: u32, wait: Duration) -> Result<bool> {
     let active = connection.atom("_NET_ACTIVE_WINDOW")?;
     let root = connection.root();
-    let deadline = timing::deadline(timing::FOCUS_WAIT);
+    let deadline = timing::deadline(wait);
     loop {
         if connection.property(root, active, false)?.words().first() == Some(&target) {
             return Ok(true);
@@ -124,6 +129,7 @@ fn wait_until_active(connection: &mut Connection, target: u32) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use super::super::fake_server::{self, Atoms, BAD_WINDOW, ROOT, Request};
@@ -157,7 +163,8 @@ mod tests {
     }
 
     fn focus_on(active: u32) -> X11Focus {
-        X11Focus::new(Arc::new(Mutex::new(fake_server::serve(desktop(active)))))
+        let server = fake_server::serve(desktop(active));
+        X11Focus::new(Arc::new(Mutex::new(server)), timing::FOCUS_WAIT)
     }
 
     #[test]
@@ -166,8 +173,40 @@ mod tests {
     }
 
     #[test]
+    fn a_class_matches_either_part_of_wm_class_in_any_case() {
+        focus_on(FIRST).focus(Window::class("FIRST")).unwrap();
+        for class in ["first", "First", "fIRST"] {
+            assert!(has_class(b"first\0First\0", class), "{class}");
+        }
+        assert!(has_class(b"navigator\0Firefox\0", "firefox"));
+        assert!(!has_class(b"first\0First\0", "firs"));
+        assert!(!has_class(b"first\0First\0", ""));
+    }
+
+    #[test]
     fn a_window_the_window_manager_does_not_activate_is_reported() {
         let result = focus_on(ROOT).focus(Window::class("first"));
         assert!(matches!(result, Err(Error::NotActivated(_))), "{result:?}");
+    }
+
+    #[test]
+    fn focus_checks_for_the_active_window_only_until_its_wait_is_over() {
+        let checks = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&checks);
+        let mut answer = desktop(ROOT);
+        let server = fake_server::serve(move |request: &Request, atoms: &mut Atoms| {
+            let active = atoms.get("_NET_ACTIVE_WINDOW");
+            if request.opcode == GET_PROPERTY
+                && request.word(0) == ROOT
+                && request.word(1) == active
+            {
+                counted.fetch_add(1, Ordering::Relaxed);
+            }
+            answer(request, atoms)
+        });
+        let mut focus = X11Focus::new(Arc::new(Mutex::new(server)), Duration::ZERO);
+        let result = focus.focus(Window::class("first"));
+        assert!(matches!(result, Err(Error::NotActivated(_))), "{result:?}");
+        assert_eq!(checks.load(Ordering::Relaxed), 1);
     }
 }

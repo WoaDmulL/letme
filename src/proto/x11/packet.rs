@@ -24,7 +24,6 @@ pub(crate) struct XError {
     pub(crate) minor: u16,
 }
 
-/// The events `letme` acts on. The rest are `Other`, so they can be skipped.
 /// An app asks the selection's owner to write `target` into `property` on `requestor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SelectionRequest {
@@ -35,6 +34,7 @@ pub(crate) struct SelectionRequest {
     pub(crate) property: u32,
 }
 
+/// The events `letme` acts on. The rest are `Other`, so they can be skipped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Event {
     SelectionRequest(SelectionRequest),
@@ -48,6 +48,10 @@ pub(crate) enum Event {
         selection: u32,
     },
     PropertyNewValue {
+        window: u32,
+        atom: u32,
+    },
+    PropertyDeleted {
         window: u32,
         atom: u32,
     },
@@ -91,11 +95,9 @@ fn read_event(code: u8, mut reader: Reader<'_>) -> Option<Event> {
             let window = reader.u32()?;
             let atom = reader.u32()?;
             reader.skip(4)?;
-            let new_value = reader.u8()? == 0;
-            Some(if new_value {
-                Event::PropertyNewValue { window, atom }
-            } else {
-                Event::Other
+            Some(match reader.u8()? {
+                0 => Event::PropertyNewValue { window, atom },
+                _ => Event::PropertyDeleted { window, atom },
             })
         }
         29 => {
@@ -212,15 +214,16 @@ mod tests {
     }
 
     #[test]
-    fn a_new_property_value_is_reported_and_a_deletion_is_not() {
+    fn a_property_change_says_whether_the_value_is_new_or_deleted() {
         let new_value = head(|w| {
             w.u8(28).u8(0).u16(1).u32(8).u32(9).u32(0).u8(0);
         });
         let deleted = head(|w| {
             w.u8(28).u8(0).u16(1).u32(8).u32(9).u32(0).u8(1);
         });
-        let expected = Event::PropertyNewValue { window: 8, atom: 9 };
-        assert_eq!(read_packet(&new_value), Some(Packet::Event(expected)));
-        assert_eq!(read_packet(&deleted), Some(Packet::Event(Event::Other)));
+        let changed = Event::PropertyNewValue { window: 8, atom: 9 };
+        assert_eq!(read_packet(&new_value), Some(Packet::Event(changed)));
+        let gone = Event::PropertyDeleted { window: 8, atom: 9 };
+        assert_eq!(read_packet(&deleted), Some(Packet::Event(gone)));
     }
 }

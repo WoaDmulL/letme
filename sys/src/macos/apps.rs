@@ -34,6 +34,8 @@ pub struct RunningApp {
     pub pid: i32,
     /// Whether the app shows in the Dock and has windows that take focus.
     pub regular: bool,
+    /// `None` for an app without a bundle, such as a bare executable.
+    pub bundle_id: Option<String>,
 }
 
 /// The running apps whose bundle identifier is `bundle_id`.
@@ -60,6 +62,22 @@ pub fn running_apps(bundle_id: &str) -> io::Result<Vec<RunningApp>> {
             running.push(unsafe { describe(app) });
         }
         Ok(running)
+    })
+}
+
+/// The app of process `pid`, if one has it.
+pub fn running_app(pid: i32) -> io::Result<Option<RunningApp>> {
+    objc::with_pool(|| {
+        let class = objc::class(c"NSRunningApplication")?;
+        // SAFETY: `+ (instancetype)runningApplicationWithProcessIdentifier:(pid_t)pid`.
+        let app = unsafe {
+            objc::object_with_pid(class, c"runningApplicationWithProcessIdentifier:", pid)
+        };
+        if app.is_null() {
+            return Ok(None);
+        }
+        // SAFETY: `app` is an `NSRunningApplication` that the pool keeps alive.
+        Ok(Some(unsafe { describe(app) }))
     })
 }
 
@@ -113,9 +131,18 @@ unsafe fn describe(app: Object) -> RunningApp {
     let pid = unsafe { objc::pid(app, c"processIdentifier") };
     // SAFETY: `- (NSApplicationActivationPolicy)activationPolicy`, an `NSInteger`.
     let policy = unsafe { objc::integer(app, c"activationPolicy") };
+    // SAFETY: `@property(readonly, copy) NSString *bundleIdentifier`, nil without a bundle.
+    let bundle = unsafe { objc::object(app, c"bundleIdentifier") };
+    let bundle_id = if bundle.is_null() {
+        None
+    } else {
+        // SAFETY: `bundle` is an `NSString`, which is a CFString, that the pool keeps alive.
+        unsafe { cf::string_value(bundle) }
+    };
     RunningApp {
         pid,
         regular: policy == REGULAR,
+        bundle_id,
     }
 }
 

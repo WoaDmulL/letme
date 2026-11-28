@@ -17,7 +17,7 @@ test_read_returns_a_large_clipboard_whole() {
     head -c 3000000 /dev/urandom | base64 -w0 >/tmp/large.txt
     clipboard_set </tmp/large.txt
     letme read >/tmp/large.read
-    cmp /tmp/large.txt /tmp/large.read || fail "read $(wc -c </tmp/large.read) bytes that differ from the 4 MB copied"
+    cmp /tmp/large.txt /tmp/large.read || fail "read $(wc -c </tmp/large.read) bytes that differ from the $(wc -c </tmp/large.txt) copied"
 }
 
 test_read_fails_when_nothing_owns_the_clipboard() {
@@ -36,7 +36,23 @@ test_read_fails_when_the_clipboard_lacks_the_type() {
 }
 
 test_copy_keeps_serving_after_letme_exits() {
-    pending "stage 2: the process that copied serves the clipboard, so letme copy must stay running"
     printf 'copied ü' | letme copy
     expect_eq "the clipboard" "$(clipboard_get)" 'copied ü'
+}
+
+# On X11, data too large for one request goes in pieces (INCR).
+test_copy_serves_a_large_clipboard_whole() {
+    head -c 3000000 /dev/urandom | base64 -w0 >/tmp/large.txt
+    letme copy </tmp/large.txt
+    clipboard_get >/tmp/large.read
+    cmp /tmp/large.txt /tmp/large.read || fail "read $(wc -c </tmp/large.read) bytes that differ from the $(wc -c </tmp/large.txt) copied"
+}
+
+test_copy_in_the_foreground_runs_until_another_program_copies() {
+    printf 'held' | letme copy --foreground &
+    local copier=$!
+    eventually output_is held clipboard_get || fail "the clipboard never held the text"
+    kill -0 "$copier" 2>/dev/null || fail "letme copy --foreground exited while it owned the clipboard"
+    printf 'taken' | clipboard_set
+    within 3 not_running "$copier" || fail "letme copy --foreground kept running after another program copied"
 }

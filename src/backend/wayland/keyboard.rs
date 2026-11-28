@@ -115,7 +115,6 @@ impl WaylandKeyboard {
         Ok(())
     }
 
-    /// Presses and releases the key, inside a press of `shift` unless Shift is down already.
     fn tap(&self, connection: &mut Connection, code: u32, shift: Option<u32>) -> Result<()> {
         let held = self.modifiers();
         let shift = shift.filter(|_| !self.shift_down());

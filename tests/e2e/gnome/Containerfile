@@ -1,0 +1,12 @@
+# Tumbleweed, so a letme built on a rolling-release host finds a glibc as new as its own.
+FROM registry.opensuse.org/opensuse/tumbleweed:latest
+
+RUN zypper --non-interactive install --no-recommends \
+        mutter xdg-desktop-portal xdg-desktop-portal-gnome gsettings-desktop-schemas \
+        dbus-1-daemon glib2-tools Mesa-dri \
+        python3 python3-gobject typelib-1_0-Gtk-4_0 dejavu-fonts fontconfig \
+        bash gawk diffutils findutils procps glibc-locale-base \
+    && zypper clean --all \
+    && fc-cache --force
+
+ENV LANG=C.UTF-8 GSK_RENDERER=cairo GDK_DISABLE=gl,vulkan GTK_A11Y=none

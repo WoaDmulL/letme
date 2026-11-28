@@ -25,7 +25,7 @@ struct CallBacks {
     _opaque: [u8; 0],
 }
 
-// CFBase.h, CFString.h, CFArray.h, CFDictionary.h, CFNumber.h
+// CFBase.h, CFString.h, CFArray.h, CFDictionary.h, CFNumber.h, CFData.h
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn CFRetain(object: Object) -> Object;
@@ -36,6 +36,8 @@ unsafe extern "C" {
     safe fn CFArrayGetTypeID() -> usize;
     safe fn CFDictionaryGetTypeID() -> usize;
     safe fn CFNumberGetTypeID() -> usize;
+    pub(super) safe fn CFDataGetTypeID() -> usize;
+    fn CFDataGetBytePtr(data: Object) -> *const u8;
     fn CFStringCreateWithBytes(
         allocator: Object,
         bytes: *const u8,
@@ -211,8 +213,21 @@ pub(super) unsafe fn i32_value(object: Object) -> Option<i32> {
     (exact != 0).then_some(value)
 }
 
-/// Whether `object` has the Core Foundation type `type_id`.
+/// The bytes in `object`, or `None` when it is not a `CFData`. They live as long as `object`.
 ///
+/// # Safety
+///
+/// `object` is a Core Foundation object that lives until the call returns.
+pub(super) unsafe fn data_bytes(object: Object) -> Option<*const u8> {
+    // SAFETY: the caller promises a live object.
+    if unsafe { CFGetTypeID(object) } != CFDataGetTypeID() {
+        return None;
+    }
+    // SAFETY: `object` is a CFData.
+    let bytes = unsafe { CFDataGetBytePtr(object) };
+    (!bytes.is_null()).then_some(bytes)
+}
+
 /// # Safety
 ///
 /// `object` is a Core Foundation object that lives until the call returns.
