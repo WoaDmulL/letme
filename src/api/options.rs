@@ -179,7 +179,7 @@ mod tests {
         assert_eq!(options.focus_wait, timing::FOCUS_WAIT);
         assert_eq!(options.portal_dialog, timing::PORTAL_DIALOG);
         assert_eq!(options.uinput_keymap, None);
-        assert!(options.paste_keys.is_empty());
+        assert_eq!(options.paste_keys, []);
     }
 
     #[test]

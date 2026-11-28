@@ -315,7 +315,7 @@ mod tests {
                     .is_some_and(|rule| rule.contains("Response"))
         });
         assert!(first_match.unwrap() < create);
-        assert!(log.calls("RequestClipboard").is_empty());
+        assert_eq!(log.calls("RequestClipboard"), []);
     }
 
     #[test]

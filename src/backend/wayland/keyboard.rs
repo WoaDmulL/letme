@@ -391,6 +391,6 @@ mod tests {
     fn releasing_a_key_never_pressed_sends_nothing() {
         let (mut keyboard, log) = keyboard();
         keyboard.key(Key::Char('x'), Direction::Release).unwrap();
-        assert!(keys(&log.requests(), keyboard.keyboard).is_empty());
+        assert_eq!(keys(&log.requests(), keyboard.keyboard), []);
     }
 }

@@ -502,7 +502,7 @@ mod tests {
             matches!(error, Error::NoKeycode(Key::Char('ф'))),
             "{error:?}"
         );
-        assert!(log.keys().is_empty());
+        assert_eq!(log.keys(), []);
         assert!(keyboard.can_type("äöü€").unwrap());
         assert!(!keyboard.can_type("aф").unwrap());
     }
@@ -564,7 +564,7 @@ mod tests {
         assert!(!keyboard.can_type("a").unwrap());
         let error = keyboard.type_text("a").unwrap_err();
         assert!(matches!(error, Error::Protocol(_)), "{error:?}");
-        assert!(log.keys().is_empty());
+        assert_eq!(log.keys(), []);
     }
 
     #[test]
@@ -700,7 +700,7 @@ mod tests {
             .map(|request| request.args().uint().unwrap())
             .collect();
         assert_eq!(keys, [44, 44]);
-        assert!(log.keys().is_empty());
+        assert_eq!(log.keys(), []);
     }
 
     #[test]
@@ -711,7 +711,7 @@ mod tests {
         let reason = std::error::Error::source(&error).unwrap().to_string();
         let expected = "the EIS server removed letme's keyboard and gave it no other";
         assert_eq!(reason, expected);
-        assert!(log.keys().is_empty());
+        assert_eq!(log.keys(), []);
     }
 
     #[test]

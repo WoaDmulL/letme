@@ -352,6 +352,6 @@ mod tests {
         assert_eq!(binds.collect::<Vec<_>>(), [(1, seat)]);
         connection.send(Some(message(5, 0, |_| {}))).unwrap();
         connection.roundtrip().unwrap();
-        assert!(connection.globals(interface::OUTPUT).is_empty());
+        assert_eq!(connection.globals(interface::OUTPUT), []);
     }
 }

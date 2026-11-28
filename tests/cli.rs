@@ -1,18 +1,14 @@
 #![forbid(unsafe_code)]
-#![expect(
-    clippy::unwrap_used,
-    reason = "a test helper fails the test when the binary cannot start"
-)]
 
+use std::io;
 use std::process::{Command, Output, Stdio};
 
-fn letme(args: &[&str]) -> Output {
+fn letme(args: &[&str]) -> io::Result<Output> {
     Command::new(env!("CARGO_BIN_EXE_letme"))
         .args(args)
         .env("LETME_BACKEND", "none")
         .stdin(Stdio::null())
         .output()
-        .unwrap()
 }
 
 fn stderr(output: &Output) -> String {
@@ -21,7 +17,7 @@ fn stderr(output: &Output) -> String {
 
 #[test]
 fn help_prints_the_usage_and_succeeds() {
-    let output = letme(&["--help"]);
+    let output = letme(&["--help"]).unwrap();
     assert_eq!(output.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&output.stdout).starts_with("usage: letme"));
 }
@@ -29,7 +25,7 @@ fn help_prints_the_usage_and_succeeds() {
 #[test]
 fn version_prints_the_version_and_succeeds() {
     for flag in ["--version", "-V"] {
-        let output = letme(&[flag]);
+        let output = letme(&[flag]).unwrap();
         assert!(output.status.success(), "{}", stderr(&output));
         let expected = format!("letme {}\n", env!("CARGO_PKG_VERSION"));
         assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
@@ -39,7 +35,7 @@ fn version_prints_the_version_and_succeeds() {
 #[test]
 fn arguments_that_match_no_command_print_the_usage_and_exit_2() {
     for args in [&[][..], &["bogus"], &["type"], &["focus", "firefox"]] {
-        let output = letme(args);
+        let output = letme(args).unwrap();
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(stderr(&output).starts_with("usage: letme"), "{args:?}");
     }
@@ -60,7 +56,7 @@ fn wrong_values_name_the_value_and_exit_2() {
         (&["click", "wheel"], r#"not a mouse button: "wheel""#),
     ];
     for (args, message) in cases {
-        let output = letme(args);
+        let output = letme(args).unwrap();
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert_eq!(stderr(&output), format!("letme: {message}\n"));
     }
@@ -83,7 +79,7 @@ fn without_a_backend_every_command_names_the_capability_and_exits_1() {
         (&["read"], "clipboard"),
     ];
     for (args, capability) in cases {
-        let output = letme(args);
+        let output = letme(args).unwrap();
         assert_eq!(output.status.code(), Some(1), "{args:?}");
         let expected = format!("letme: this desktop offers no way to control the {capability}\n");
         assert_eq!(stderr(&output), expected);
@@ -91,25 +87,25 @@ fn without_a_backend_every_command_names_the_capability_and_exits_1() {
 }
 
 #[cfg(target_os = "linux")]
-fn letme_writing_to_a_full_disk(args: &[&str], stream: &str) -> Output {
-    let full = || Stdio::from(std::fs::File::create("/dev/full").unwrap());
+fn letme_writing_to_a_full_disk(args: &[&str], stream: &str) -> io::Result<Output> {
+    let full = std::fs::File::create("/dev/full")?;
     let mut command = Command::new(env!("CARGO_BIN_EXE_letme"));
     command
         .args(args)
         .env("LETME_BACKEND", "none")
         .stdin(Stdio::null());
     if stream == "stdout" {
-        command.stdout(full());
+        command.stdout(full);
     } else {
-        command.stderr(full());
+        command.stderr(full);
     }
-    command.output().unwrap()
+    command.output()
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn a_failed_stdout_write_is_reported_not_a_crash() {
-    let output = letme_writing_to_a_full_disk(&["--help"], "stdout");
+    let output = letme_writing_to_a_full_disk(&["--help"], "stdout").unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(stderr(&output).starts_with("letme: cannot write stdout: "));
 }
@@ -117,6 +113,6 @@ fn a_failed_stdout_write_is_reported_not_a_crash() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_failed_error_report_keeps_the_exit_code() {
-    let output = letme_writing_to_a_full_disk(&["bogus"], "stderr");
+    let output = letme_writing_to_a_full_disk(&["bogus"], "stderr").unwrap();
     assert_eq!(output.status.code(), Some(2));
 }

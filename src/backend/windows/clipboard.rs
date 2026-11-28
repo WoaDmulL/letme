@@ -319,7 +319,7 @@ mod tests {
         assert_eq!(clipboard.read(PNG_MIME).unwrap(), None);
         clipboard.restore(Vec::new()).unwrap();
         assert_eq!(clipboard.read(TEXT_MIME).unwrap(), None);
-        assert!(clipboard.save().unwrap().is_empty());
+        assert_eq!(clipboard.save().unwrap(), []);
     }
 
     #[test]

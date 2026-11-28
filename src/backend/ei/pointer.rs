@@ -250,7 +250,7 @@ mod tests {
             let error = pointer.move_to(x, y).unwrap_err();
             assert!(matches!(error, Error::OutOfRange { .. }), "{error:?}");
         }
-        assert!(motions(&log, ABSOLUTE).is_empty());
+        assert_eq!(motions(&log, ABSOLUTE), []);
     }
 
     #[test]
@@ -303,7 +303,7 @@ mod tests {
     fn a_button_letme_did_not_press_sends_no_release() {
         let (mut pointer, log) = pointer();
         pointer.button(Button::Middle, Direction::Release).unwrap();
-        assert!(buttons(&log, POINTER_BUTTON).is_empty());
+        assert_eq!(buttons(&log, POINTER_BUTTON), []);
     }
 
     #[test]

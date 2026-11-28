@@ -472,7 +472,7 @@ mod tests {
             moved_by,
             Err(Error::UnsupportedOperation(Operation::MoveBy))
         ));
-        assert!(sent.reports().is_empty());
+        assert_eq!(sent.reports(), Reports::new());
     }
 
     #[test]

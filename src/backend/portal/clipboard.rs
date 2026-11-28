@@ -427,7 +427,7 @@ mod tests {
             Some(&b"mine"[..])
         );
         assert_eq!(clipboard.save().unwrap(), [Content::text("mine")]);
-        assert!(log.calls("SelectionRead").is_empty());
+        assert_eq!(log.calls("SelectionRead"), []);
     }
 
     #[test]
